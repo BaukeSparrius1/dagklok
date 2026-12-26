@@ -2,13 +2,13 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: deep-gray; icon-glyph: clock;
 
-// Versie 10
+// Versie 11
 // Dagklok: je dag als klok, op je toegangsscherm, je beginscherm en groot in beeld.
 // Afspraken komen uit de agenda van deze iPhone, taken eventueel uit je eigen Google Tasks.
 // Herinneringen blijven op deze iPhone.
 // Widgetparameter "start" maakt van een widget een startknop.
 
-const VERSIE = 10;
+const VERSIE = 11;
 const BRON = "https://raw.githubusercontent.com/BaukeSparrius1/dagklok/main/Dagklok.js";
 const MIN = 60000;
 const fm = FileManager.local();
@@ -554,8 +554,16 @@ async function openApp() {
   // ---- bouwstenen ----
   // De app is altijd licht. Knoppen zijn hele rijen, want Scriptable maakt losse knoppen in een rij altijd blauw.
   const P = LIGHT;
-  // Een aangetikte rij blijft geselecteerd en reageert dan niet op een tweede tik. Opnieuw tekenen heft dat op.
-  const tap = (r, f) => { r.onSelect = async () => { draw(); try { await f(); } catch (e) { logError(e); } draw(); }; };
+  // Tik je een venster weg zonder knop, dan geeft Scriptable soms nooit antwoord. Daarom wacht de lijst nergens op:
+  // de tik is meteen klaar, de actie start los daarvan, en zolang die loopt wordt de lijst steeds ververst.
+  const timers = new Set();
+  const later = (ms, f) => { const t = Timer.schedule(ms, false, () => { timers.delete(t); if (open) f(); }); timers.add(t); };
+  let turn = 0;
+  const tap = (r, f) => { r.onSelect = () => {
+    const mine = ++turn; let ready = false;
+    const refresh = () => { draw(); if (!ready && mine === turn) later(1500, refresh); };
+    later(50, async () => { later(400, refresh); try { await f(); } catch (e) { logError(e); } ready = true; draw(); });
+  }; };
   let used = 0, rows = [], trail = [];
   const row = (h, bg) => { const r = new UITableRow(); r.height = h; used += h; r.cellSpacing = 8; r.dismissOnSelect = false; r.backgroundColor = new Color(bg || P.bg); table.addRow(r); rows.push(r); return r; };
   const cell = (r, title, sub, o = {}) => {
@@ -611,7 +619,7 @@ async function openApp() {
       if (S.level > 1 && t.dur > 5) more("Alleen 5 minuten", () => begin(t, true));
       if (L.length > 1) more("Andere taak", async () => { S.tasks = [...S.tasks.filter(x => x !== t), t]; S.order = S.tasks.map(x => x.id); draw(); await save(); });
     }
-    row(6); choice("Toevoegen", "+", () => add());
+    row(6); choice("Toevoegen", "+", () => into("new"));
   }
   function taskRow(t, bg) {
     const r = row(60, bg), c = r.addImage(miniDisc(34, t.dur, P)); c.widthWeight = 13; c.leftAligned();
@@ -647,6 +655,21 @@ async function openApp() {
     button(S.tasks[0] ? "Genoeg voor nu" : "Terug naar de klok", () => go("home"));
   }
   // Alles over één taak, bereikbaar door erop te tikken.
+  // Kiezen wat je toevoegt gebeurt in de lijst zelf. Alleen voor het typen is een venster nodig.
+  function fresh() {
+    backRow("Toevoegen");
+    choice("Taak", "›", () => add("task"), { sub: "Iets wat je wilt doen", h: 66 });
+    choice("Afspraak", "›", () => add("event"), { sub: "Komt in je agenda", h: 66 });
+    choice("Herinnering", "›", () => add("rem"), { sub: "Je krijgt een melding", h: 66 });
+    const known = Object.keys(S.hist).filter(t => !S.tasks.some(x => estKey(x.title) === estKey(t))).slice(-6).reverse();
+    if (known.length) head("Nog een keer doen");
+    for (const title of known) {
+      const dur = S.est[estKey(title)] || Math.min(240, Math.max(5, Math.ceil(S.hist[title] / 5) * 5));
+      const r = row(60), c = r.addImage(miniDisc(34, dur, P)); c.widthWeight = 13; c.leftAligned();
+      cell(r, title, du(dur), { w: 77 }); cell(r, "+", null, { w: 10, right: true });
+      tap(r, () => addTask(title, dur));
+    }
+  }
   const theTask = () => S.tasks.find(t => t.id === picked);
   function task() {
     const t = theTask(); if (!t) { trail = []; screen = "all"; return all(); }
@@ -683,7 +706,7 @@ async function openApp() {
     const L = S.tasks.filter(t => !t.day || t.day <= today()), later = S.tasks.filter(t => !L.includes(t));
     line("Taken", { font: Font.boldSystemFont(20), h: 58, sub: L.length ? "Samen " + du(L.reduce((n, t) => n + t.dur, 0)) + ". Tik op een taak om te beginnen." : "Er staat niets open." });
     L.forEach(t => taskRow(t));
-    choice("Toevoegen", "+", () => add());
+    choice("Toevoegen", "+", () => into("new"));
     if (later.length) { head("Taken voor later"); later.forEach(t => taskRow(t)); }
     // Vandaag onder elkaar. Hoe langer iets duurt, hoe hoger het blok.
     head("De rest van je dag");
@@ -741,7 +764,7 @@ async function openApp() {
     if (!open) return;
     if (screen === "timer" && !S.timer) screen = "home";
     table.removeAllRows(); used = 0; rows = [];
-    ({ home, timer, finished, all, set: settings, cals: calendars, task, time })[screen]();
+    ({ home, timer, finished, all, set: settings, cals: calendars, task, time, new: fresh })[screen]();
     // Wit tot onderaan, ook als de iPhone op donker staat. Niet hoger dan het scherm, zodat een kort scherm bovenaan begint.
     row(Math.max(40, Device.screenSize().height - 100 - used));
     if (shown) table.reload();
@@ -779,22 +802,23 @@ async function openApp() {
     S.hist[T.title] = result.real; S.lastDone = Date.now(); S.tasks = S.tasks.filter(t => t.id !== T.id); S.timer = null;
     go("finished"); await change({ op: "klaar", id: T.id });
   }
-  async function add(only) {
-    const a = new Alert();
-    a.title = "Toevoegen"; a.message = only ? "Wat wil je doen?" : 'Je kunt de tijd erbij typen, zoals "morgen half 4 tandarts".';
-    a.addTextField(only ? "Was ophangen" : "Over 20 min thee zetten", "");
-    const kinds = only ? ["task"] : ["task", "rem", "event"];
-    for (const k of kinds) a.addAction({ task: only ? "Zet erin" : "Taak", rem: "Herinnering", event: "Afspraak" }[k]);
-    a.addCancelAction("Annuleren");
-    const i = await a.presentAlert(); if (i < 0) return;
-    const kind = kinds[i], r = parse(a.textFieldValue(0));
+  const leaveNew = () => { if (screen === "new") back(); else draw(); };
+  async function addTask(title, dur) {
+    const t = { id: uid(), title, dur };
+    S.est[estKey(title)] = dur; S.tasks.push(t); leaveNew(); await change({ op: "nieuw", ref: t.id, titel: title });
+    if (S.level > 1 && !S.step[estKey(title)]) await askStep(t);
+  }
+  async function add(kind) {
+    const a = new Alert(), [title, message, example] = {
+      task: ["Nieuwe taak", "Wat wil je doen?", "Was ophangen 10 min"],
+      event: ["Nieuwe afspraak", "Wat en wanneer?", "Morgen half 4 tandarts"],
+      rem: ["Nieuwe herinnering", "Waaraan, en wanneer?", "Over 20 min thee zetten"]
+    }[kind];
+    a.title = title; a.message = message; a.addTextField(example, ""); a.addAction("Toevoegen"); a.addCancelAction("Annuleren");
+    if (await a.presentAlert() !== 0) return;
+    const r = parse(a.textFieldValue(0));
     if (!r.title) return a.textFieldValue(0).trim() ? tell("Typ ook wat het is.") : undefined;
-    if (kind === "task") {
-      const t = { id: uid(), title: r.title, dur: Math.min(240, Math.max(1, r.dur || S.est[estKey(r.title)] || 15)) };
-      S.est[estKey(t.title)] = t.dur; S.tasks.push(t); draw(); await change({ op: "nieuw", ref: t.id, titel: t.title });
-      if (S.level > 1 && !S.step[estKey(t.title)]) await askStep(t);
-      return;
-    }
+    if (kind === "task") return addTask(r.title, Math.min(240, Math.max(1, r.dur || S.est[estKey(r.title)] || 15)));
     const dur = r.dur || 60;
     let at = null;
     if (r.start != null) { const d = dd(r.date || today()); d.setHours(Math.floor(r.start / 60), r.start % 60, 0, 0); at = d.getTime(); }
@@ -810,7 +834,7 @@ async function openApp() {
       if (n === 0 && at >= Date.now()) break;
       at = null;
     }
-    if (kind === "rem") { const m = { id: uid(), title: r.title, at }; S.rems.push(m); draw(); return save(); }
+    if (kind === "rem") { const m = { id: uid(), title: r.title, at }; S.rems.push(m); leaveNew(); return save(); }
     const W = cal.cals.filter(c => c.write);
     if (!W.length) return tell("Ik kan nog niet in je agenda schrijven. Zet Agenda voor Scriptable op volledige toegang.");
     let c = W[0];
@@ -820,7 +844,7 @@ async function openApp() {
       const n = await q.presentSheet(); if (n < 0) return; c = W[n];
     }
     try { await addEvent({ title: r.title, s: at, e: at + dur * MIN, cal: c.id }); } catch (e) { logError(e); return tell("De afspraak is niet opgeslagen.\n" + e); }
-    S.lastCal = c.id; await save(); await refreshCalendar();
+    S.lastCal = c.id; leaveNew(); await save(); await refreshCalendar();
   }
   async function tell(t) { const a = new Alert(); a.title = "Dagklok"; a.message = t; a.addCancelAction("Oké"); await a.presentAlert(); }
 
@@ -840,7 +864,7 @@ async function openApp() {
   refreshCalendar().then(save).then(pull).catch(logError);
   if (!S.timer && (action === "nieuw" || action === "start")) add("task").catch(logError);
   await closed;
-  open = false; clock.invalidate();
+  open = false; clock.invalidate(); timers.forEach(t => t.invalidate());
 }
 
 // Tekening van iemand die meewerkt tijdens de timer.
