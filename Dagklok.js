@@ -2,18 +2,18 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: deep-gray; icon-glyph: clock;
 
-// Versie 7
+// Versie 8
 // Dagklok: je dag als klok, op je toegangsscherm, je beginscherm en groot in beeld.
 // Afspraken komen uit de agenda van deze iPhone, taken eventueel uit je eigen Google Tasks.
 // Herinneringen blijven op deze iPhone.
 // Widgetparameter "start" maakt van een widget een startknop.
 
-const VERSIE = 7;
+const VERSIE = 8;
 const BRON = "https://raw.githubusercontent.com/BaukeSparrius1/dagklok/main/Dagklok.js";
 const MIN = 60000;
 const fm = FileManager.local();
 const FILE = fm.joinPath(fm.documentsDirectory(), "dagklok.json");
-const DEFAULTS = { tasks: [], rems: [], hide: [], hist: {}, mode: 24, mate: true, guard: true, lastCal: null, timer: null, url: null, queue: [], est: {}, order: [] };
+const DEFAULTS = { tasks: [], rems: [], hide: [], hist: {}, mode: 24, mate: true, guard: true, lastCal: null, timer: null, url: null, queue: [], est: {}, order: [], level: 1, step: {}, from: 9 * 60, to: 21 * 60, quiet: null, lastDone: 0 };
 
 function load() {
   try {
@@ -80,16 +80,68 @@ function toTasks(s, taken) {
   }).sort((a, b) => (a.day ? 1 : 0) - (b.day ? 1 : 0) || place(a) - place(b) || a.n - b.n).map(({ id, title, dur, day }) => ({ id, title, dur, day }));
 }
 
+// ---------- hulp ----------
+// Hoeveel Dagklok helpt om te beginnen. Hoger is meer seintjes en meer houvast.
+const LEVELS = [
+  ["Licht", "Geen seintjes. Je kiest zelf uit je taken."],
+  ["Gewoon", "Eén taak tegelijk, één seintje per dag."],
+  ["Extra", "Drie seintjes per dag en een eerste stap."],
+  ["Veel", "Elk uur een seintje zolang er iets openstaat."]
+];
+
+// Momenten voor een seintje om te beginnen, voor vandaag en de twee dagen erna.
+// Nooit tijdens een afspraak, buiten de gekozen uren of vlak na een taak die af is.
+function nudgeTimes(s, events) {
+  const now = Date.now(), t = s.timer, out = [];
+  if (!s.level) return out;
+  const gap = (s.level === 3 ? 30 : 60) * MIN;
+  const free = Math.max(now + 20 * MIN, s.lastDone + gap, t ? (t.since ? Math.max(now, timerEnd(t)) : now) + 60 * MIN : 0);
+  const busy = events.filter(e => !e.all && !s.hide.includes(e.cal));
+  for (let n = 0; n < 3; n++) {
+    const d = new Date(); d.setDate(d.getDate() + n);
+    if (n === 0 && (s.quiet === ds(d) || (s.level === 1 && ds(new Date(s.lastDone)) === ds(d)))) continue;
+    const at = m => new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, m).getTime();
+    let slots;
+    if (s.level === 1) slots = [at(s.from + 60)];
+    else if (s.level === 2) slots = [at(s.from + 60), at((s.from + s.to) / 2), at(s.to - 180)];
+    else { slots = n === 0 ? [free] : []; for (let m = s.from; m <= s.to - 60; m += 60) slots.push(at(m)); }
+    for (let x of slots.sort((a, b) => a - b)) {
+      if (x < free) continue;
+      for (const e of busy) if (e.s <= x && e.e > x) x = e.e + 5 * MIN;
+      if (x < at(s.from) || x >= at(s.to) || (out.length && x - out[out.length - 1] < 30 * MIN)) continue;
+      out.push(x);
+    }
+  }
+  return out;
+}
+function nudgeText(s, t, i) {
+  const step = s.step[estKey(t.title)], size = "Ongeveer " + du(t.dur) + ". ";
+  if (s.level === 1) return size + "Zullen we beginnen?";
+  const all = [step ? "Eerste stap: " + step : "Begin met 5 minuten. Daarna mag je stoppen.", size + "Zet de timer aan, dan zie je de tijd lopen.", "Nog niet begonnen? Dat geeft niet. Vijf minuten telt ook."];
+  return all[i % all.length];
+}
+
 // ---------- meldingen ----------
-async function syncNotifications(s) {
+async function syncNotifications(s, events) {
   const pending = await Notification.allPending();
   const mine = pending.map(n => n.identifier).filter(i => i.startsWith("dagklok-"));
   if (mine.length) await Notification.removePending(mine);
-  const plan = s.rems.filter(r => r.at > Date.now()).sort((a, b) => a.at - b.at).slice(0, 50)
+  const now = Date.now(), t = s.timer;
+  const plan = s.rems.filter(r => r.at > now).sort((a, b) => a.at - b.at).slice(0, 30)
     .map(r => ["dagklok-r-" + r.id, r.title, "Herinnering", r.at]);
-  if (s.timer && s.timer.since && timerEnd(s.timer) > Date.now())
-    plan.push(["dagklok-timer", s.timer.title, "De tijd is om. Klaar, of nog even door?", timerEnd(s.timer)]);
+  if (t && t.since) {
+    const end = timerEnd(t);
+    plan.push(["dagklok-timer", t.title, "De tijd is om. Klaar, of nog even door?", end]);
+    if (s.level === 3 && t.est >= 10) plan.push(["dagklok-half", t.title, "Je bent op de helft. Goed bezig.", end - t.est * MIN / 2]);
+    for (const m of [[], [], [10], [5, 15]][s.level]) plan.push(["dagklok-door-" + m, t.title, "Nog bezig? Tik op Klaar als het af is.", end + m * MIN]);
+  } else if (t && s.level > 1) plan.push(["dagklok-pauze", t.title, "Je staat op pauze. Zullen we weer verder?", now + (s.level === 3 ? 10 : 15) * MIN]);
+  // iOS bewaart hooguit 64 geplande meldingen.
+  nudgeTimes(s, events).slice(0, 60 - plan.length).forEach((at, i) => {
+    const task = s.tasks.find(x => (!t || x.id !== t.id) && (!x.day || x.day <= ds(new Date(at))));
+    if (task) plan.push(["dagklok-begin-" + i, task.title, nudgeText(s, task, i), at]);
+  });
   for (const [id, title, body, at] of plan) {
+    if (at <= now) continue;
     const n = new Notification();
     n.identifier = id; n.title = title; n.body = body; n.sound = "default";
     n.openURL = link("klok"); n.setTriggerDate(new Date(at));
@@ -133,8 +185,8 @@ async function checkFocus() {
 }
 
 // ---------- widgets ----------
-const DARK = { ink: "#ffffff", soft: "#a7a9ae", bg: "#17181b", track: "#ffffff", hot: "#ff6a47", card: "#2a2d32" };
-const LIGHT = { ink: "#17181b", soft: "#5f6167", bg: "#ffffff", track: "#17181b", hot: "#d6401f", card: "#f2f2ef" };
+const DARK = { ink: "#ffffff", soft: "#a7a9ae", bg: "#17181b", track: "#ffffff", hot: "#ff6a47", card: "#212327", night: "#6d7690", day: "#3f4248" };
+const LIGHT = { ink: "#17181b", soft: "#5f6167", bg: "#ffffff", track: "#17181b", hot: "#d6401f", card: "#f2f2ef", night: "#4a5060", day: "#cfcfc9" };
 const INK = new Color("#ffffff"), SOFT = new Color("#a7a9ae"), HOT = new Color("#ff6a47"), BG = new Color("#17181b");
 
 function view(s, cal) {
@@ -143,9 +195,9 @@ function view(s, cal) {
   const cur = timed.filter(e => e.s <= now && e.e > now).pop();
   const midnight = new Date(); midnight.setHours(24, 0, 0, 0);
   const next = timed.find(e => e.s > now && e.s < Math.max(midnight.getTime(), now + 12 * 60 * MIN));
-  const wedges = timed.map(e => ({ s: e.s, e: Math.max(e.e, e.s + 10 * MIN), color: e.color }));
+  const wedges = timed.map(e => ({ s: e.s, e: Math.max(e.e, e.s + 10 * MIN), color: e.color, title: e.title }));
   const t = s.timer;
-  if (t) wedges.push({ s: now - t.acc - (t.since ? now - t.since : 0), e: Math.max(now, t.since ? timerEnd(t) : now + t.est * MIN - t.acc), color: "#ffffff", task: true });
+  if (t) wedges.push({ s: now - t.acc - (t.since ? now - t.since : 0), e: Math.max(now, t.since ? timerEnd(t) : now + t.est * MIN - t.acc), color: "#ffffff", title: t.title, task: true });
   return { now, cur, next, wedges, timer: t, task: s.tasks[0], ok: cal.ok, rems: s.rems.map(r => r.at) };
 }
 
@@ -310,6 +362,95 @@ function parse(txt,nowM=nm(),tod=today()){
  if(!r.kind)r.kind=r.start!=null||r.date?'event':'task';
  r.title=s.replace(/\s+/g,' ').replace(/^[\s,.]+|[\s,]+$/g,'').replace(/^(aan|om te|om) /i,'');r.title=r.title&&r.title[0].toUpperCase()+r.title.slice(1);return r}
 
+// De grote klok, met de namen in de vlakken als ze passen.
+function bigClock(size, mode, v, pal) {
+  const c = new DrawContext(); c.size = new Size(size, size); c.opaque = false; c.respectScreenScale = true; c.setTextAlignedCenter();
+  const m = size / 2, k = size / 380, R = 160 * k, r = 68 * k;
+  const d0 = new Date(v.now); d0.setHours(0, 0, 0, 0);
+  const lo = mode === 24 ? d0.getTime() : v.now, hi = lo + mode * 60 * MIN, nowD = new Date(v.now), nowM = nowD.getHours() * 60 + nowD.getMinutes();
+  const at = min => mode === 24 ? min / 4 + 180 : min / 2, angle = ms => at(nowM) + (ms - v.now) / MIN / (mode === 24 ? 4 : 2);
+  const pt = (q, a) => new Point(m + q * Math.sin(a * Math.PI / 180), m - q * Math.cos(a * Math.PI / 180));
+  const wedge = (r1, r2, a, b, color) => {
+    const p = new Path(), n = Math.max(2, Math.ceil((b - a) / 3));
+    p.move(pt(r2, a));
+    for (let i = 1; i <= n; i++) p.addLine(pt(r2, a + (b - a) * i / n));
+    for (let i = n; i >= 0; i--) p.addLine(pt(r1, a + (b - a) * i / n));
+    p.closeSubpath(); c.addPath(p); c.setFillColor(color); c.fillPath();
+  };
+  const circle = (q, d, color) => { c.setFillColor(new Color(color)); c.fillEllipse(new Rect(q.x - d, q.y - d, 2 * d, 2 * d)); };
+  const line = (r1, r2, a, w, color) => { const p = new Path(); p.move(pt(r1, a)); p.addLine(pt(r2, a)); c.addPath(p); c.setStrokeColor(new Color(color)); c.setLineWidth(w); c.strokePath(); };
+  const words = (t, x, y, w, f, font, color) => { c.setFont(font(f)); c.setTextColor(new Color(color)); c.drawTextInRect(t, new Rect(x - w / 2, y - f * 0.62, w, f * 1.35)); };
+
+  circle(new Point(m, m), R, pal.card);
+  // Rand: donker is nacht, licht is dag.
+  if (mode === 24) { wedge(R, R + 7 * k, at(-120), at(420), new Color(pal.night)); wedge(R, R + 7 * k, at(420), at(1320), new Color(pal.day)); }
+  else wedge(R, R + 7 * k, 0, 360, new Color(pal.day));
+  // De vrije tijd tot de volgende afspraak.
+  if (v.next && !v.cur) wedge(r, R, angle(v.now), angle(Math.min(v.next.s, hi)), new Color(pal.hot, 0.16));
+  for (let h = 0; h < mode; h++) {
+    line(R - 6 * k, R, at(h * 60), 1.2, pal.soft);
+    if (mode === 12 || h % 3 === 0) { const q = pt(R + 18 * k, at(h * 60)); words(String(h || mode), q.x, q.y, 30, 13, Font.semiboldSystemFont, h % 6 ? pal.soft : pal.ink); }
+  }
+
+  const W = v.wedges.filter(w => w.e > lo && w.s < hi).sort((a, b) => a.s - b.s), ends = [];
+  const cover = (a, b) => a !== b && a.s < b.e && b.s < a.e;
+  const placed = W.map(w => {
+    const two = W.some(x => cover(w, x)), lane = !two || (ends[0] || 0) <= w.s ? 0 : 1;
+    ends[lane] = w.e;
+    const r1 = two && lane === 0 ? (r + R) / 2 + 1 : r, r2 = two && lane === 1 ? (r + R) / 2 - 1 : R - 2 * k;
+    const a = angle(Math.max(w.s, lo)) + 0.4; return { w, r1, r2, a, b: Math.max(a + 2, angle(Math.min(w.e, hi)) - 0.4) };
+  });
+  for (const { w, r1, r2, a, b } of placed) wedge(r1, r2, a, b, new Color(w.task ? pal.ink : w.color, w.e <= v.now ? 0.4 : 1));
+  // Scriptable kan tekst niet draaien, dus de naam staat recht en alleen als hij helemaal in het vlak past.
+  for (const { w, r1, r2, a, b } of placed) {
+    const mid = (a + b) / 2, f = 13;
+    const fits = (q, wide) => {
+      for (let i = 0; i <= 8; i++) for (const [x, y] of [[(i / 8 - 0.5) * wide, -f * 0.6], [(i / 8 - 0.5) * wide, f * 0.6]]) {
+        const X = q.x + x - m, Y = q.y + y - m, dist = Math.hypot(X, Y), turn = ((Math.atan2(X, -Y) * 180 / Math.PI - mid) % 360 + 540) % 360 - 180;
+        if (dist < r1 + 2 || dist > r2 - 2 || Math.abs(turn) > (b - a) / 2) return false;
+      }
+      return true;
+    };
+    name: for (let n = w.title.length; n >= Math.min(5, w.title.length); n--) {
+      const t = n < w.title.length ? w.title.slice(0, n).trim() + "…" : w.title, wide = t.length * f * 0.58 + 4;
+      if (wide > 150) continue;
+      for (const off of [0, 8, -8, 16, -16, 24, -24]) {
+        const q = pt((r1 + r2) / 2 + off, mid);
+        if (fits(q, wide)) { words(t, q.x, q.y, wide + 12, f, Font.semiboldSystemFont, w.task ? pal.bg : w.e <= v.now ? pal.ink : onColor(w.color)); break name; }
+      }
+    }
+  }
+  for (const x of v.rems.filter(x => x > v.now && x < hi)) { const q = pt(R - 14 * k, angle(x)); circle(q, 7, pal.bg); circle(q, 5, pal.ink); }
+  line(r - 4 * k, R + 3 * k, angle(v.now), 3, pal.hot); circle(pt(R + 3 * k, angle(v.now)), 5.5, pal.hot);
+
+  const x = v.cur || v.next, left = x ? du(Math.ceil(((v.cur ? x.e : x.s) - v.now) / MIN)) : "";
+  words(hm(nowD), m, m - 13 * k, 2 * r, 32 * k, Font.boldSystemFont, pal.ink);
+  words(x ? (v.cur ? "nog " : "over ") + left : v.ok ? "rest is vrij" : "", m, m + 13 * k, 2 * r - 8, 15.5 * k, Font.boldSystemFont, x ? pal.hot : pal.soft);
+  if (x) words(x.title.length > 14 ? x.title.slice(0, 13).trim() + "…" : x.title, m, m + 33 * k, 2 * r - 22 * k, 14 * k, Font.mediumSystemFont, pal.soft);
+  return c.getImage();
+}
+// Zwart of wit, wat het best leest op deze kleur.
+function onColor(h) {
+  const [r, g, b] = [1, 3, 5].map(i => { const x = parseInt(h.slice(i, i + 2), 16) / 255; return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.3 ? "#17181b" : "#ffffff";
+}
+
+// Hoeveel minuten iets duurt, als stuk van een uur. Dezelfde schijf loopt leeg tijdens de timer.
+function miniDisc(size, min, pal) {
+  const c = new DrawContext(); c.size = new Size(size, size); c.opaque = false; c.respectScreenScale = true;
+  const m = size / 2, a = Math.min(360, min * 6), n = Math.max(2, Math.ceil(a / 5)), p = new Path();
+  c.setFillColor(new Color(pal.ink, 0.12)); c.fillEllipse(new Rect(0, 0, size, size));
+  p.move(new Point(m, m)); for (let i = 0; i <= n; i++) { const q = a * i / n * Math.PI / 180; p.addLine(new Point(m + (m - 2) * Math.sin(q), m - (m - 2) * Math.cos(q))); }
+  p.closeSubpath(); c.addPath(p); c.setFillColor(new Color(pal.hot)); c.fillPath();
+  return c.getImage();
+}
+function block(w, h, color, label, ink) {
+  const c = new DrawContext(); c.size = new Size(w, h); c.opaque = false; c.respectScreenScale = true;
+  const p = new Path(), q = Math.min(14, w / 2, h / 2); p.addRoundedRect(new Rect(0, 0, w, h), q, q); c.addPath(p); c.setFillColor(new Color(color)); c.fillPath();
+  if (label) { c.setTextAlignedCenter(); c.setFont(Font.boldSystemFont(20)); c.setTextColor(new Color(ink)); c.drawTextInRect(label, new Rect(0, h / 2 - 13, w, 28)); }
+  return c.getImage();
+}
+
 function disc(size, rem) {
   const c = new DrawContext(); c.size = new Size(size, size); c.opaque = false; c.respectScreenScale = true;
   const m = size / 2, pt = (r, a) => new Point(m + r * Math.sin(a * Math.PI / 180), m - r * Math.cos(a * Math.PI / 180));
@@ -335,9 +476,11 @@ async function openApp() {
   S.rems = S.rems.filter(r => r.at > Date.now());
   const el = () => S.timer.acc + (S.timer.since ? Date.now() - S.timer.since : 0);
 
+  // Achter elkaar, zodat een oude planning nooit een nieuwe overschrijft.
+  let queue = Promise.resolve();
   async function save() {
     store(S);
-    try { await syncNotifications(S); } catch (e) {
+    try { const job = queue.then(() => syncNotifications(S, cal.events)); queue = job.catch(() => {}); await job; } catch (e) {
       logError(e);
       if (!told) { told = true; note = "Meldingen lukken nog niet. Zet ze aan bij Instellingen, Scriptable."; draw(); }
     }
@@ -349,7 +492,7 @@ async function openApp() {
   async function pull() {
     if (!S.url) return;
     if (busy) { again = true; return; }
-    busy = true;
+    busy = true; const before = JSON.stringify(S.tasks);
     try {
       do {
         again = false;
@@ -365,7 +508,8 @@ async function openApp() {
         linkError = "";
       } while (again);
     } catch (e) { logError(e); linkError = String(e.message || e); }
-    busy = false; store(S); draw();
+    busy = false; draw();
+    if (JSON.stringify(S.tasks) === before) store(S); else await save();
   }
   async function change(a) {
     if (S.url) S.queue.push(a);
@@ -413,45 +557,59 @@ async function openApp() {
   };
   const line = (t, o = {}) => cell(row(o.h || 44, o.bg), t, o.sub, o);
   const picture = (img, h, bg) => { const c = row(h, bg).addImage(img); c.centerAligned(); };
-  const button = (t, f, main, h) => { const r = row(h || (main ? 60 : 50), main ? P.ink : P.bg); cell(r, t, null, { center: true, color: main ? P.bg : P.ink, font: main ? Font.boldSystemFont(20) : Font.mediumSystemFont(16) }); r.onSelect = f; };
-  const pair = list => { const r = row(50); for (const [t, f] of list) { const b = r.addButton(t); b.centerAligned(); b.titleColor = new Color(P.ink); b.titleFont = Font.semiboldSystemFont(16); b.widthWeight = 10; b.onTap = f; } };
+  const wide = Math.min(420, Device.screenSize().width - 40);
+  const button = (t, f, main, h) => {
+    if (main) { const r = row(68, h), c = r.addImage(block(wide, 56, P.ink, t, P.bg)); c.centerAligned(); r.onSelect = f; return; }
+    const r = row(h || 50); cell(r, t, null, { center: true, font: Font.mediumSystemFont(16) }); r.onSelect = f;
+  };
+  const pair = (list, bg) => { const r = row(50, bg); for (const [t, f] of list) { const b = r.addButton(t); b.centerAligned(); b.titleColor = new Color(P.ink); b.titleFont = Font.semiboldSystemFont(16); b.widthWeight = 10; b.onTap = f; } };
   const head = t => line(t, { font: Font.boldSystemFont(20), h: 50 });
   const go = to => { screen = to; draw(); };
 
   // ---- schermen ----
   function home() {
-    const v = view(S, cal), x = v.cur || v.next, min = x ? Math.ceil(((v.cur ? x.e : x.s) - v.now) / MIN) : 0;
-    const naam = dayName(new Date()); line(naam[0].toUpperCase() + naam.slice(1), { center: true, font: Font.boldSystemFont(20) });
+    const v = view(S, cal), top = row(48), naam = dayName(new Date());
+    cell(top, naam[0].toUpperCase() + naam.slice(1), null, { w: 64, font: Font.boldSystemFont(19) }); small(top, "Instellingen", () => go("set"), 36);
     if (note) line(note, { h: 60, color: P.hot, font: Font.semiboldSystemFont(15) });
     if (cal.ok === false) line("Je agenda is nog niet zichtbaar.", { sub: "Ga naar Instellingen, Apps, Scriptable en zet Agenda op volledige toegang.", h: 76, color: P.hot });
-    picture(dial(320, S.mode, v, false, P, [x ? (v.cur ? "nog " : "over ") + du(min) : cal.ok ? "rest is vrij" : cal.ok === null ? "agenda laden" : "", hm(new Date())]), 336);
-    for (const e of [v.cur, ...cal.events.filter(e => !e.all && e.s > v.now && ds(new Date(e.s)) === today() && !S.hide.includes(e.cal))].filter(Boolean).slice(0, 3)) {
-      const r = row(40); cell(r, "●", null, { w: 6, color: e.color, right: true });
-      cell(r, hm(new Date(e.s)), null, { w: 14, color: P.soft, font: Font.mediumSystemFont(15) }); cell(r, e.title, null, { w: 80, font: Font.semiboldSystemFont(16) });
-    }
-    const t = S.tasks[0];
-    if (S.timer) { line(S.timer.title, { sub: "De timer staat nog aan.", h: 60, bg: P.card }); button("Terug naar de timer", () => go("timer"), true); }
-    else if (!t) { line("Geen taken", { sub: "Zet er één klein ding in, dan kun je beginnen.", h: 60, bg: P.card }); button("Taak toevoegen", () => add("task"), true); }
+    picture(bigClock(316, S.mode, v, P), 324);
+    const L = S.tasks.filter(t => !t.day || t.day <= today()), t = L[0] || S.tasks[0], step = t && S.level > 1 && S.step[estKey(t.title)];
+    if (S.timer) { line(S.timer.title, { sub: "De timer staat nog aan.", h: 64, bg: P.card, font: Font.boldSystemFont(20) }); button("Terug naar de timer", () => go("timer"), true, P.card); }
+    else if (!t) { line("Geen taken", { sub: "Zet er één klein ding in, dan kun je beginnen.", h: 64, bg: P.card, font: Font.boldSystemFont(20) }); button("Taak toevoegen", () => add("task"), true, P.card); }
+    else if (!S.level) { for (const x of (L.length ? L : S.tasks).slice(0, 3)) taskRow(x, P.card); }
     else {
-      const r = row(64, P.card); cell(r, t.title, S.hist[t.title] ? "Vorige keer: " + S.hist[t.title] + " min" : "Hoe lang denk je?", { w: 58 });
-      const step = (s, n) => { const b = r.addButton(s); b.widthWeight = 12; b.centerAligned(); b.titleFont = Font.boldSystemFont(24); b.titleColor = new Color(P.ink); b.onTap = async () => { t.dur = Math.max(5, Math.min(240, t.dur + n)); S.est[estKey(t.title)] = t.dur; draw(); await save(); }; };
-      step("−", -5); cell(r, du(t.dur), null, { w: 20, center: true }); step("+", 5);
-      button("Start", () => begin(t), true);
-      if (S.tasks.length > 1) button("Andere taak", async () => { S.tasks.push(S.tasks.shift()); S.order = S.tasks.map(t => t.id); draw(); await save(); }, false, 44);
+      const gap = v.next && !v.cur ? Math.floor((v.next.s - v.now) / MIN) : 1e9, r = row(72, P.card);
+      const c = r.addImage(miniDisc(48, t.dur, P)); c.widthWeight = 17; c.leftAligned();
+      cell(r, t.title, step ? "Eerste stap: " + step : t.dur > gap ? "Je hebt nog " + du(gap) + " tot " + v.next.title + "." : "Begin je nu, dan ben je klaar om " + hm(new Date(v.now + t.dur * MIN)) + ".", { w: 83, font: Font.boldSystemFont(20) });
+      const q = row(52, P.card); cell(q, S.hist[t.title] ? "Vorige keer: " + S.hist[t.title] + " min" : "Hoe lang denk je?", null, { w: 48, font: Font.systemFont(16) });
+      const adjust = (s, n) => { const b = q.addButton(s); b.widthWeight = 14; b.centerAligned(); b.titleFont = Font.boldSystemFont(26); b.titleColor = new Color(P.ink); b.onTap = async () => { t.dur = Math.max(5, Math.min(240, t.dur + n)); S.est[estKey(t.title)] = t.dur; draw(); await save(); }; };
+      adjust("−", -5); cell(q, du(t.dur), null, { w: 24, center: true, font: Font.boldSystemFont(18) }); adjust("+", 5);
+      button("Start", () => begin(t), true, P.card);
+      const more = [];
+      if (S.level > 1 && t.dur > 5) more.push(["Alleen 5 minuten", () => begin(t, true)]);
+      if (L.length > 1) more.push(["Andere taak", async () => { S.tasks = [...S.tasks.filter(x => x !== t), t]; S.order = S.tasks.map(x => x.id); draw(); await save(); }]);
+      if (more.length) pair(more, P.card);
     }
-    pair([["Toevoegen", () => add()], ["Alles", () => go("all")]]);
-    pair([[S.mode === 24 ? "Komende 12 uur" : "Hele dag", async () => { S.mode = S.mode === 24 ? 12 : 24; draw(); await save(); }], ["Instellingen", () => go("set")]]);
+    row(6); pair([["Overzicht", () => go("all")], ["Toevoegen", () => add()]]);
+  }
+  function taskRow(t, bg) {
+    const r = row(60, bg), c = r.addImage(miniDisc(34, t.dur, P)); c.widthWeight = 13; c.leftAligned();
+    cell(r, t.title, du(t.dur) + (t.day ? ", voor " + dayName(dd(t.day)) : ""), { w: 65 }); if (!S.timer) small(r, "Start", () => begin(t), 22);
+    r.onSelect = () => editTask(t);
   }
   function timer() {
     const T = S.timer, r = T.est - el() / MIN, bg = "#1b222d";
     line(T.title, { center: true, font: Font.boldSystemFont(23), h: 56, bg });
+    const step = S.level > 1 && S.step[estKey(T.title)];
+    if (step && el() < T.est * MIN / 4) line("Eerste stap: " + step, { center: true, font: Font.systemFont(16), h: 30, bg });
     picture(disc(220, r), 226, bg);
     line(r >= 1 ? "nog " + du(Math.ceil(r)) : r > 0 ? "nog heel even" : r > -1 ? "de tijd is om" : "al " + du(-r) + " extra", { center: true, font: Font.boldSystemFont(23), h: 40, bg });
     line(!T.since ? "Pauze" : r > 0 ? "klaar om " + hm(new Date(Date.now() + r * MIN)) : "Klaar, of nog even door?", { center: true, font: Font.systemFont(16), h: 30, bg, color: "#aab4c3" });
+    if (S.level > 1 && T.since) { const p = 1 - r / T.est; line(p < 0.25 ? "Je bent begonnen. Dat is vaak het lastigste." : p < 0.75 ? "Goed bezig. Blijf bij dit ene ding." : p < 1 ? "Bijna. Rond het rustig af." : "Allebei is goed.", { center: true, font: Font.mediumSystemFont(16), h: 34, bg }); }
     if (S.mate) picture(Image.fromData(Data.fromBase64String(SCENE)), 190, bg);
-    button("Klaar", done, true);
+    button("Klaar", done, true, bg);
     pair([["5 min erbij", async () => { T.est = Math.max(T.est, Math.ceil(el() / MIN)) + 5; draw(); await save(); }], [T.since ? "Pauze" : "Verder", async () => { if (T.since) { T.acc = el(); T.since = 0; } else T.since = Date.now(); draw(); await save(); }]]);
-    pair([["Stoppen", async () => { S.timer = null; go("home"); await save(); }], ["Terug naar de klok", () => go("home")]]);
+    pair([[T.small ? "Genoeg voor nu" : "Stoppen", async () => { S.timer = null; go("home"); await save(); }], ["Terug naar de klok", () => go("home")]]);
   }
   function finished() {
     line("Gedaan: " + result.title, { center: true, font: Font.boldSystemFont(24), h: 90 });
@@ -462,32 +620,63 @@ async function openApp() {
       const p = new Path(); p.addRoundedRect(new Rect(0, 0, Math.max(12, 320 * n / big), 26), 6, 6); c.addPath(p); c.setFillColor(new Color(col)); c.fillPath();
       row(40).addImage(c.getImage()).leftAligned();
     }
-    if (S.tasks[0]) button("Start: " + S.tasks[0].title, () => begin(S.tasks[0]), true);
+    if (S.tasks[0]) { line("Hierna: " + S.tasks[0].title, { sub: du(S.tasks[0].dur), h: 64, center: true }); button("Start", () => begin(S.tasks[0]), true); }
     button(S.tasks[0] ? "Genoeg voor nu" : "Terug naar de klok", () => go("home"));
   }
-  const small = (r, t, f) => { const b = r.addButton(t); b.widthWeight = 20; b.rightAligned(); b.titleColor = new Color(P.ink); b.titleFont = Font.semiboldSystemFont(15); b.onTap = f; };
+  const small = (r, t, f, w) => { const b = r.addButton(t); b.widthWeight = w || 20; b.rightAligned(); b.titleColor = new Color(P.ink); b.titleFont = Font.semiboldSystemFont(15); b.onTap = f; };
   function all() {
     button("Terug naar de klok", () => go("home"));
     if (linkError) line("Google Tasks is niet bereikbaar.", { sub: "Ik probeer het vanzelf opnieuw. " + linkError, h: 84, color: P.hot });
     else if (S.url) line("Deze taken staan ook in Google Tasks.", { h: 40, font: Font.systemFont(14), color: P.soft });
-    head("Taken");
-    if (!S.tasks.length) line("Geen taken.", { color: P.soft });
-    for (const t of S.tasks) { const r = row(56); cell(r, t.title, du(t.dur) + (t.day ? ", voor " + dayName(dd(t.day)) : ""), { w: 60 }); if (!S.timer) small(r, "Start", () => begin(t)); small(r, "Weg", async () => { S.tasks = S.tasks.filter(x => x !== t); if (S.timer && S.timer.id === t.id) S.timer = null; draw(); await change({ op: "weg", id: t.id }); }); }
-    head("Herinneringen");
-    if (!S.rems.length) line("Geen herinneringen.", { color: P.soft });
+    const L = S.tasks.filter(t => !t.day || t.day <= today()), later = S.tasks.filter(t => !L.includes(t));
+    line("Taken", { font: Font.boldSystemFont(20), h: 58, sub: L.length ? "Samen " + du(L.reduce((n, t) => n + t.dur, 0)) + ". Tik op een taak om hem aan te passen." : "Er staat niets open." });
+    L.forEach(t => taskRow(t));
+    if (later.length) { head("Taken voor later"); later.forEach(t => taskRow(t)); }
+    // Vandaag onder elkaar. Hoe langer iets duurt, hoe hoger het blok.
+    head("De rest van je dag");
+    const now = Date.now(), E = cal.events.filter(e => e.e > now && ds(new Date(e.s)) <= today() && !S.hide.includes(e.cal));
+    for (const e of E.filter(e => e.all)) line(e.title, { sub: "hele dag", h: 52 });
+    const part = (h, color, time, title, sub, soft) => {
+      const r = row(h), b = r.addImage(block(12, h - 6, color)); b.widthWeight = 7; b.leftAligned();
+      cell(r, time, null, { w: 17, color: P.soft, font: Font.mediumSystemFont(15) }); cell(r, title, sub, { w: 76, color: soft ? P.soft : P.ink });
+    };
+    const tall = m => Math.round(46 + Math.min(180, m) / 3);
+    let at = now;
+    for (const e of E.filter(e => !e.all)) {
+      const gap = (e.s - at) / MIN, m = (e.e - Math.max(e.s, now)) / MIN;
+      if (gap >= 10) part(tall(gap), P.day, hm(new Date(at)), du(gap) + " vrij", null, true);
+      part(tall(m), e.color, e.s <= now ? "nu" : hm(new Date(e.s)), e.title, e.s <= now ? "nog " + du(m) + ", tot " + hm(new Date(e.e)) : du(m) + ", tot " + hm(new Date(e.e)));
+      at = Math.max(at, e.e);
+    }
+    if (cal.ok) part(46, P.day, at === now ? "nu" : hm(new Date(at)), "De rest is vrij", null, true);
+    if (S.rems.length) head("Herinneringen");
     for (const m of [...S.rems].sort((a, b) => a.at - b.at)) { const r = row(56); cell(r, m.title, when(m.at), { w: 80 }); small(r, "Weg", async () => { S.rems = S.rems.filter(x => x !== m); draw(); await save(); }); }
-    head("Nog vandaag in je agenda");
-    const E = cal.events.filter(e => e.e > Date.now() && ds(new Date(e.s)) <= today() && !S.hide.includes(e.cal));
-    if (!E.length) line("Niets meer vandaag.", { color: P.soft });
-    for (const e of E) { const r = row(56); cell(r, "●", null, { w: 6, color: e.color }); cell(r, e.title, e.all ? "hele dag" : hm(new Date(e.s)) + " tot " + hm(new Date(e.e)), { w: 94 }); }
+    button("Toevoegen", () => add());
   }
+  const sw = (t, on, f, col) => { const r = row(52); if (col) cell(r, "●", null, { w: 6, color: col }); cell(r, t, null, { w: 74 }); cell(r, on ? "Aan" : "Uit", null, { w: 20, right: true, color: on ? P.ink : P.soft }); r.onSelect = async () => { f(); draw(); await save(); }; };
   function settings() {
     button("Terug naar de klok", () => go("home"));
-    const sw = (t, on, f, col) => { const r = row(52); if (col) cell(r, "●", null, { w: 6, color: col }); cell(r, t, null, { w: 74 }); cell(r, on ? "Aan" : "Uit", null, { w: 20, right: true, color: on ? P.ink : P.soft }); r.onSelect = async () => { f(); draw(); await save(); }; };
+    head("Hoeveel hulp wil je om te beginnen?");
+    LEVELS.forEach(([t, sub], i) => {
+      const on = S.level === i, r = row(64, on ? P.card : P.bg);
+      cell(r, on ? "●" : "○", null, { w: 9, color: on ? P.hot : P.soft, font: Font.boldSystemFont(20) }); cell(r, t, sub, { w: 91 });
+      r.onSelect = async () => { S.level = i; S.mate = i > 0; draw(); await save(); };
+    });
+    if (S.level) {
+      const r = row(56); cell(r, "Seintjes tussen", null, { w: 50 }); cell(r, hm(new Date(2026, 0, 1, 0, S.from)) + " en " + hm(new Date(2026, 0, 1, 0, S.to)), null, { w: 50, right: true }); r.onSelect = hours;
+      sw("Vandaag even geen seintjes", S.quiet === today(), () => { S.quiet = S.quiet === today() ? null : today(); });
+    }
     sw("Gezelschap bij de timer", S.mate, () => { S.mate = !S.mate; });
+    head("De klok");
+    const m = row(52); cell(m, "Laat zien", null, { w: 50 }); cell(m, S.mode === 24 ? "Hele dag" : "Komende 12 uur", null, { w: 50, right: true }); m.onSelect = async () => { S.mode = S.mode === 24 ? 12 : 24; draw(); await save(); };
+    const c = row(52); cell(c, "Agenda's kiezen", null, { w: 80 }); cell(c, "›", null, { w: 20, right: true, color: P.soft }); c.onSelect = () => go("cals");
+    head("Meer");
     sw("Afleidende apps tegenhouden", S.guard, () => { S.guard = !S.guard; });
     button(S.url ? "Google Tasks ontkoppelen" : "Google Tasks koppelen", connect);
     button("Bijwerken (je hebt versie " + VERSIE + ")", update);
+  }
+  function calendars() {
+    button("Terug naar instellingen", () => go("set"));
     head("Welke agenda's wil je zien?");
     if (!cal.cals.length) line("Geen agenda's gevonden.", { color: P.soft });
     for (const c of cal.cals) sw(c.title, !S.hide.includes(c.id), () => { S.hide = S.hide.includes(c.id) ? S.hide.filter(x => x !== c.id) : [...S.hide, c.id]; }, c.color);
@@ -498,21 +687,53 @@ async function openApp() {
     P = screen === "timer" || Device.isUsingDarkAppearance() ? DARK : LIGHT;
     if (screen === "timer") P = { ...DARK, bg: "#1b222d", card: "#2a3341" };
     table.removeAllRows();
-    ({ home, timer, finished, all, set: settings })[screen]();
+    ({ home, timer, finished, all, set: settings, cals: calendars })[screen]();
     if (shown) table.reload();
   }
 
   // ---- acties ----
-  async function begin(t) {
+  async function hours() {
+    const pick = async (title, m) => {
+      const a = new Alert(); a.title = title; a.addAction("Tijd kiezen"); a.addCancelAction("Annuleren");
+      if (await a.presentAlert() !== 0) return null;
+      const p = new DatePicker(); p.initialDate = new Date(2026, 0, 1, 0, m);
+      try { const d = await p.pickTime(); return d.getHours() * 60 + d.getMinutes(); } catch (e) { return null; }
+    };
+    const from = await pick("Vanaf hoe laat wil je seintjes?", S.from); if (from == null) return;
+    const to = await pick("Tot hoe laat wil je seintjes?", S.to); if (to == null) return;
+    if (to - from < 240) return tell("Kies minstens 4 uur tussen begin en eind.");
+    S.from = from; S.to = to; draw(); await save();
+  }
+  async function askStep(t) {
+    const a = new Alert(); a.title = "Wat is het eerste kleine stapje?"; a.message = t.title;
+    a.addTextField("Bijvoorbeeld: mand pakken", S.step[estKey(t.title)] || ""); a.addAction("Opslaan"); a.addCancelAction("Overslaan");
+    if (await a.presentAlert() !== 0) return;
+    const x = a.textFieldValue(0).trim(); if (x) S.step[estKey(t.title)] = x; else delete S.step[estKey(t.title)];
+    draw(); await save();
+  }
+  async function editTask(t) {
+    const a = new Alert(), list = []; a.title = t.title;
+    const opt = (label, f) => { a.addAction(label); list.push(f); };
+    if (S.tasks[0] !== t) opt("Als eerste doen", async () => { S.tasks = [t, ...S.tasks.filter(x => x !== t)]; S.order = S.tasks.map(x => x.id); draw(); await save(); });
+    opt("Tijd aanpassen", async () => {
+      const q = new Alert(), T = [5, 10, 15, 20, 30, 45, 60, 90]; q.title = "Hoe lang denk je?"; T.forEach(n => q.addAction(du(n))); q.addCancelAction("Annuleren");
+      const n = await q.presentSheet(); if (n < 0) return; t.dur = T[n]; S.est[estKey(t.title)] = t.dur; draw(); await save();
+    });
+    if (S.level > 1) opt("Eerste stap", () => askStep(t));
+    a.addDestructiveAction("Verwijderen"); list.push(async () => { S.tasks = S.tasks.filter(x => x !== t); if (S.timer && S.timer.id === t.id) S.timer = null; draw(); await change({ op: "weg", id: t.id }); });
+    a.addCancelAction("Annuleren");
+    const i = await a.presentSheet(); if (i >= 0) await list[i]();
+  }
+  async function begin(t, five) {
     if (!S.timer) {
       S.tasks = [t, ...S.tasks.filter(x => x !== t)]; S.order = S.tasks.map(x => x.id);
-      S.timer = { id: t.id, title: t.title, est: t.dur, first: t.dur, since: Date.now(), acc: 0 };
+      S.timer = { id: t.id, title: t.title, est: five ? 5 : t.dur, first: t.dur, since: Date.now(), acc: 0, small: !!five };
     }
     go("timer"); await save();
   }
   async function done() {
     const T = S.timer; result = { title: T.title, first: T.first, real: Math.max(1, Math.round(el() / MIN)) };
-    S.hist[T.title] = result.real; S.tasks = S.tasks.filter(t => t.id !== T.id); S.timer = null;
+    S.hist[T.title] = result.real; S.lastDone = Date.now(); S.tasks = S.tasks.filter(t => t.id !== T.id); S.timer = null;
     go("finished"); await change({ op: "klaar", id: T.id });
   }
   async function add(only) {
@@ -527,7 +748,9 @@ async function openApp() {
     if (!r.title) return tell("Typ ook wat het is.");
     if (kind === "task") {
       const t = { id: uid(), title: r.title, dur: Math.min(240, Math.max(1, r.dur || S.est[estKey(r.title)] || 15)) };
-      S.est[estKey(t.title)] = t.dur; S.tasks.push(t); draw(); return change({ op: "nieuw", ref: t.id, titel: t.title });
+      S.est[estKey(t.title)] = t.dur; S.tasks.push(t); draw(); await change({ op: "nieuw", ref: t.id, titel: t.title });
+      if (S.level > 1 && !S.step[estKey(t.title)]) await askStep(t);
+      return;
     }
     const dur = r.dur || 60;
     let at = null;
@@ -570,7 +793,8 @@ async function openApp() {
     if (nm() !== last && screen === "home") { refreshCalendar().then(pull).catch(logError); }
     last = nm(); draw();
   } });
-  refreshCalendar().then(pull).catch(logError);
+  // Bij elke keer openen de seintjes opnieuw plannen, om je afspraken heen.
+  refreshCalendar().then(save).then(pull).catch(logError);
   if (!S.timer && (action === "nieuw" || action === "start")) add("task").catch(logError);
   await closed;
   open = false; clock.invalidate();
