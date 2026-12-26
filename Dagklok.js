@@ -2,13 +2,13 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: deep-gray; icon-glyph: clock;
 
-// Versie 8
+// Versie 9
 // Dagklok: je dag als klok, op je toegangsscherm, je beginscherm en groot in beeld.
 // Afspraken komen uit de agenda van deze iPhone, taken eventueel uit je eigen Google Tasks.
 // Herinneringen blijven op deze iPhone.
 // Widgetparameter "start" maakt van een widget een startknop.
 
-const VERSIE = 8;
+const VERSIE = 9;
 const BRON = "https://raw.githubusercontent.com/BaukeSparrius1/dagklok/main/Dagklok.js";
 const MIN = 60000;
 const fm = FileManager.local();
@@ -451,20 +451,20 @@ function block(w, h, color, label, ink) {
   return c.getImage();
 }
 
-function disc(size, rem) {
+function disc(size, rem, pal) {
   const c = new DrawContext(); c.size = new Size(size, size); c.opaque = false; c.respectScreenScale = true;
   const m = size / 2, pt = (r, a) => new Point(m + r * Math.sin(a * Math.PI / 180), m - r * Math.cos(a * Math.PI / 180));
-  c.setFillColor(new Color("#2a3341")); c.fillEllipse(new Rect(1, 1, size - 2, size - 2));
+  c.setFillColor(new Color(pal.card)); c.fillEllipse(new Rect(1, 1, size - 2, size - 2));
   const a = Math.min(359.9, Math.abs(rem) * 6), p = new Path(), n = Math.max(2, Math.ceil(a / 4));
   if (a > 0.5) {
     p.move(new Point(m, m)); for (let i = 0; i <= n; i++) p.addLine(pt(m * 0.82, a * i / n)); p.closeSubpath(); c.addPath(p);
-    if (rem > 0) { c.setFillColor(HOT); c.fillPath(); } else { c.setStrokeColor(HOT); c.setLineWidth(4); c.strokePath(); }
+    if (rem > 0) { c.setFillColor(new Color(pal.hot)); c.fillPath(); } else { c.setStrokeColor(new Color(pal.hot)); c.setLineWidth(4); c.strokePath(); }
   }
   for (let i = 0; i < 12; i++) {
     const t = new Path(); t.move(pt(m * (i % 3 ? 0.88 : 0.84), i * 30)); t.addLine(pt(m * 0.94, i * 30));
-    c.addPath(t); c.setStrokeColor(INK); c.setLineWidth(i % 3 ? 1.5 : 3); c.strokePath();
+    c.addPath(t); c.setStrokeColor(new Color(pal.ink)); c.setLineWidth(i % 3 ? 1.5 : 3); c.strokePath();
   }
-  c.setFillColor(INK); c.fillEllipse(new Rect(m - 4, m - 4, 8, 8));
+  c.setFillColor(new Color(pal.ink)); c.fillEllipse(new Rect(m - 4, m - 4, 8, 8));
   return c.getImage();
 }
 
@@ -472,7 +472,7 @@ async function openApp() {
   let action = (args.queryParameters && args.queryParameters.actie) || "";
   if (!action && String(args.widgetParameter || "").trim().toLowerCase() === "start") action = "start";
   const S = load(), table = new UITable();
-  let cal = { ok: null, cals: [], events: [] }, screen = "home", result = null, note = "", told = false, open = true, shown = false;
+  let cal = { ok: null, cals: [], events: [] }, screen = "home", result = null, note = "", told = false, open = true, shown = false, picked = null;
   S.rems = S.rems.filter(r => r.at > Date.now());
   const el = () => S.timer.acc + (S.timer.since ? Date.now() - S.timer.since : 0);
 
@@ -502,7 +502,7 @@ async function openApp() {
         const real = id => got.nieuw[id] || id;
         for (const q of S.queue) if (q.id) q.id = real(q.id);
         for (const t of S.tasks) t.id = real(t.id);
-        S.order = S.order.map(real); if (S.timer) S.timer.id = real(S.timer.id);
+        S.order = S.order.map(real); if (S.timer) S.timer.id = real(S.timer.id); picked = real(picked);
         // Is er intussen iets veranderd, dan eerst dat versturen.
         if (S.queue.length) again = true; else S.tasks = toTasks(S, got.taken);
         linkError = "";
@@ -544,7 +544,8 @@ async function openApp() {
   }
 
   // ---- bouwstenen ----
-  let P = DARK;
+  // De app is altijd licht. Knoppen zijn hele rijen, want Scriptable maakt losse knoppen in een rij altijd blauw.
+  const P = LIGHT;
   const row = (h, bg) => { const r = new UITableRow(); r.height = h; r.cellSpacing = 8; r.dismissOnSelect = false; r.backgroundColor = new Color(bg || P.bg); table.addRow(r); return r; };
   const cell = (r, title, sub, o = {}) => {
     const c = sub ? r.addText(title, sub) : r.addText(title);
@@ -560,16 +561,17 @@ async function openApp() {
   const wide = Math.min(420, Device.screenSize().width - 40);
   const button = (t, f, main, h) => {
     if (main) { const r = row(68, h), c = r.addImage(block(wide, 56, P.ink, t, P.bg)); c.centerAligned(); r.onSelect = f; return; }
-    const r = row(h || 50); cell(r, t, null, { center: true, font: Font.mediumSystemFont(16) }); r.onSelect = f;
+    const r = row(h || 50); cell(r, t, null, { center: true, font: Font.semiboldSystemFont(16) }); r.onSelect = f;
   };
-  const pair = (list, bg) => { const r = row(50, bg); for (const [t, f] of list) { const b = r.addButton(t); b.centerAligned(); b.titleColor = new Color(P.ink); b.titleFont = Font.semiboldSystemFont(16); b.widthWeight = 10; b.onTap = f; } };
+  const choice = (t, value, f, o = {}) => { const r = row(o.h || 52, o.bg); cell(r, t, o.sub, { w: 60, font: o.font }); cell(r, value, null, { w: 40, right: true, font: o.valueFont || Font.semiboldSystemFont(17), color: o.valueColor }); r.onSelect = f; };
   const head = t => line(t, { font: Font.boldSystemFont(20), h: 50 });
+  const open1 = t => { picked = t.id; go("task"); };
   const go = to => { screen = to; draw(); };
 
   // ---- schermen ----
   function home() {
     const v = view(S, cal), top = row(48), naam = dayName(new Date());
-    cell(top, naam[0].toUpperCase() + naam.slice(1), null, { w: 64, font: Font.boldSystemFont(19) }); small(top, "Instellingen", () => go("set"), 36);
+    cell(top, naam[0].toUpperCase() + naam.slice(1), null, { w: 64, font: Font.boldSystemFont(19) }); cell(top, "Instellingen", null, { w: 36, right: true, font: Font.semiboldSystemFont(16) }); top.onSelect = () => go("set");
     if (note) line(note, { h: 60, color: P.hot, font: Font.semiboldSystemFont(15) });
     if (cal.ok === false) line("Je agenda is nog niet zichtbaar.", { sub: "Ga naar Instellingen, Apps, Scriptable en zet Agenda op volledige toegang.", h: 76, color: P.hot });
     picture(bigClock(316, S.mode, v, P), 324);
@@ -581,35 +583,35 @@ async function openApp() {
       const gap = v.next && !v.cur ? Math.floor((v.next.s - v.now) / MIN) : 1e9, r = row(72, P.card);
       const c = r.addImage(miniDisc(48, t.dur, P)); c.widthWeight = 17; c.leftAligned();
       cell(r, t.title, step ? "Eerste stap: " + step : t.dur > gap ? "Je hebt nog " + du(gap) + " tot " + v.next.title + "." : "Begin je nu, dan ben je klaar om " + hm(new Date(v.now + t.dur * MIN)) + ".", { w: 83, font: Font.boldSystemFont(20) });
-      const q = row(52, P.card); cell(q, S.hist[t.title] ? "Vorige keer: " + S.hist[t.title] + " min" : "Hoe lang denk je?", null, { w: 48, font: Font.systemFont(16) });
-      const adjust = (s, n) => { const b = q.addButton(s); b.widthWeight = 14; b.centerAligned(); b.titleFont = Font.boldSystemFont(26); b.titleColor = new Color(P.ink); b.onTap = async () => { t.dur = Math.max(5, Math.min(240, t.dur + n)); S.est[estKey(t.title)] = t.dur; draw(); await save(); }; };
-      adjust("−", -5); cell(q, du(t.dur), null, { w: 24, center: true, font: Font.boldSystemFont(18) }); adjust("+", 5);
+      r.onSelect = () => open1(t);
+      choice(S.hist[t.title] ? "Vorige keer: " + S.hist[t.title] + " min" : "Hoe lang denk je?", du(t.dur) + "  ›", () => { picked = t.id; go("time"); }, { bg: P.card, font: Font.systemFont(16), valueFont: Font.boldSystemFont(18) });
       button("Start", () => begin(t), true, P.card);
-      const more = [];
-      if (S.level > 1 && t.dur > 5) more.push(["Alleen 5 minuten", () => begin(t, true)]);
-      if (L.length > 1) more.push(["Andere taak", async () => { S.tasks = [...S.tasks.filter(x => x !== t), t]; S.order = S.tasks.map(x => x.id); draw(); await save(); }]);
-      if (more.length) pair(more, P.card);
+      const more = (t, f) => { const r = row(44, P.card); cell(r, t, null, { center: true, font: Font.semiboldSystemFont(16) }); r.onSelect = f; };
+      if (S.level > 1 && t.dur > 5) more("Alleen 5 minuten", () => begin(t, true));
+      if (L.length > 1) more("Andere taak", async () => { S.tasks = [...S.tasks.filter(x => x !== t), t]; S.order = S.tasks.map(x => x.id); draw(); await save(); });
     }
-    row(6); pair([["Overzicht", () => go("all")], ["Toevoegen", () => add()]]);
+    row(6); choice("Overzicht", "›", () => go("all")); choice("Toevoegen", "+", () => add());
   }
   function taskRow(t, bg) {
     const r = row(60, bg), c = r.addImage(miniDisc(34, t.dur, P)); c.widthWeight = 13; c.leftAligned();
-    cell(r, t.title, du(t.dur) + (t.day ? ", voor " + dayName(dd(t.day)) : ""), { w: 65 }); if (!S.timer) small(r, "Start", () => begin(t), 22);
-    r.onSelect = () => editTask(t);
+    cell(r, t.title, du(t.dur) + (t.day ? ", voor " + dayName(dd(t.day)) : ""), { w: 77 }); cell(r, "›", null, { w: 10, right: true });
+    r.onSelect = () => open1(t);
   }
   function timer() {
-    const T = S.timer, r = T.est - el() / MIN, bg = "#1b222d";
+    const T = S.timer, r = T.est - el() / MIN, bg = P.bg;
     line(T.title, { center: true, font: Font.boldSystemFont(23), h: 56, bg });
     const step = S.level > 1 && S.step[estKey(T.title)];
     if (step && el() < T.est * MIN / 4) line("Eerste stap: " + step, { center: true, font: Font.systemFont(16), h: 30, bg });
-    picture(disc(220, r), 226, bg);
+    picture(disc(210, r, P), 214, bg);
     line(r >= 1 ? "nog " + du(Math.ceil(r)) : r > 0 ? "nog heel even" : r > -1 ? "de tijd is om" : "al " + du(-r) + " extra", { center: true, font: Font.boldSystemFont(23), h: 40, bg });
-    line(!T.since ? "Pauze" : r > 0 ? "klaar om " + hm(new Date(Date.now() + r * MIN)) : "Klaar, of nog even door?", { center: true, font: Font.systemFont(16), h: 30, bg, color: "#aab4c3" });
+    line(!T.since ? "Pauze" : r > 0 ? "klaar om " + hm(new Date(Date.now() + r * MIN)) : "Klaar, of nog even door?", { center: true, font: Font.systemFont(16), h: 30, bg, color: P.soft });
     if (S.level > 1 && T.since) { const p = 1 - r / T.est; line(p < 0.25 ? "Je bent begonnen. Dat is vaak het lastigste." : p < 0.75 ? "Goed bezig. Blijf bij dit ene ding." : p < 1 ? "Bijna. Rond het rustig af." : "Allebei is goed.", { center: true, font: Font.mediumSystemFont(16), h: 34, bg }); }
-    if (S.mate) picture(Image.fromData(Data.fromBase64String(SCENE)), 190, bg);
+    if (S.mate) picture(Image.fromData(Data.fromBase64String(SCENE)), 170, bg);
     button("Klaar", done, true, bg);
-    pair([["5 min erbij", async () => { T.est = Math.max(T.est, Math.ceil(el() / MIN)) + 5; draw(); await save(); }], [T.since ? "Pauze" : "Verder", async () => { if (T.since) { T.acc = el(); T.since = 0; } else T.since = Date.now(); draw(); await save(); }]]);
-    pair([[T.small ? "Genoeg voor nu" : "Stoppen", async () => { S.timer = null; go("home"); await save(); }], ["Terug naar de klok", () => go("home")]]);
+    button("5 min erbij", async () => { T.est = Math.max(T.est, Math.ceil(el() / MIN)) + 5; draw(); await save(); }, false, 46);
+    button(T.since ? "Pauze" : "Verder", async () => { if (T.since) { T.acc = el(); T.since = 0; } else T.since = Date.now(); draw(); await save(); }, false, 46);
+    button(T.small ? "Genoeg voor nu" : "Stoppen", async () => { S.timer = null; go("home"); await save(); }, false, 46);
+    button("Terug naar de klok", () => go("home"), false, 46);
   }
   function finished() {
     line("Gedaan: " + result.title, { center: true, font: Font.boldSystemFont(24), h: 90 });
@@ -623,13 +625,41 @@ async function openApp() {
     if (S.tasks[0]) { line("Hierna: " + S.tasks[0].title, { sub: du(S.tasks[0].dur), h: 64, center: true }); button("Start", () => begin(S.tasks[0]), true); }
     button(S.tasks[0] ? "Genoeg voor nu" : "Terug naar de klok", () => go("home"));
   }
-  const small = (r, t, f, w) => { const b = r.addButton(t); b.widthWeight = w || 20; b.rightAligned(); b.titleColor = new Color(P.ink); b.titleFont = Font.semiboldSystemFont(15); b.onTap = f; };
+  // Alles over één taak, bereikbaar door erop te tikken.
+  const theTask = () => S.tasks.find(t => t.id === picked);
+  function task() {
+    const t = theTask(); if (!t) { screen = "all"; return all(); }
+    button("Terug naar het overzicht", () => go("all"));
+    picture(miniDisc(120, t.dur, P), 140);
+    line(t.title, { center: true, font: Font.boldSystemFont(23), h: 44 });
+    if (t.day) line("voor " + dayName(dd(t.day)), { center: true, color: P.soft, font: Font.systemFont(16), h: 30 });
+    if (!S.timer) button("Start", () => begin(t), true);
+    choice("Hoe lang denk je?", du(t.dur) + "  ›", () => go("time"));
+    if (S.level > 1) choice("Eerste stap", "›", () => askStep(t), { sub: S.step[estKey(t.title)] || "Nog niet gekozen", h: 60 });
+    if (S.tasks[0] !== t) choice("Als eerste doen", "›", async () => { S.tasks = [t, ...S.tasks.filter(x => x !== t)]; S.order = S.tasks.map(x => x.id); go("home"); await save(); });
+    const r = row(52); cell(r, "Verwijderen", null, { color: P.hot });
+    r.onSelect = async () => {
+      const a = new Alert(); a.title = "Taak verwijderen?"; a.message = t.title; a.addDestructiveAction("Verwijderen"); a.addCancelAction("Annuleren");
+      if (await a.presentAlert() !== 0) return;
+      S.tasks = S.tasks.filter(x => x.id !== t.id); if (S.timer && S.timer.id === t.id) S.timer = null;
+      go("all"); await change({ op: "weg", id: t.id });
+    };
+  }
+  function time() {
+    const t = theTask(); if (!t) { screen = "home"; return home(); }
+    line("Hoe lang denk je?", { sub: t.title, h: 68, font: Font.boldSystemFont(22) });
+    for (const n of [...new Set([5, 10, 15, 20, 25, 30, 45, 60, 90, 120, t.dur])].sort((a, b) => a - b)) {
+      const on = n === t.dur, r = row(54, on ? P.card : P.bg), c = r.addImage(miniDisc(38, n, P)); c.widthWeight = 15; c.leftAligned();
+      cell(r, du(n), null, { w: 65, font: on ? Font.boldSystemFont(19) : Font.mediumSystemFont(18) }); cell(r, on ? "●" : "", null, { w: 20, right: true, color: P.hot });
+      r.onSelect = async () => { t.dur = n; S.est[estKey(t.title)] = n; go(S.tasks[0] === t && !S.timer ? "home" : "task"); await save(); };
+    }
+  }
   function all() {
     button("Terug naar de klok", () => go("home"));
     if (linkError) line("Google Tasks is niet bereikbaar.", { sub: "Ik probeer het vanzelf opnieuw. " + linkError, h: 84, color: P.hot });
     else if (S.url) line("Deze taken staan ook in Google Tasks.", { h: 40, font: Font.systemFont(14), color: P.soft });
     const L = S.tasks.filter(t => !t.day || t.day <= today()), later = S.tasks.filter(t => !L.includes(t));
-    line("Taken", { font: Font.boldSystemFont(20), h: 58, sub: L.length ? "Samen " + du(L.reduce((n, t) => n + t.dur, 0)) + ". Tik op een taak om hem aan te passen." : "Er staat niets open." });
+    line("Taken", { font: Font.boldSystemFont(20), h: 58, sub: L.length ? "Samen " + du(L.reduce((n, t) => n + t.dur, 0)) + ". Tik op een taak om te beginnen." : "Er staat niets open." });
     L.forEach(t => taskRow(t));
     if (later.length) { head("Taken voor later"); later.forEach(t => taskRow(t)); }
     // Vandaag onder elkaar. Hoe langer iets duurt, hoe hoger het blok.
@@ -650,7 +680,11 @@ async function openApp() {
     }
     if (cal.ok) part(46, P.day, at === now ? "nu" : hm(new Date(at)), "De rest is vrij", null, true);
     if (S.rems.length) head("Herinneringen");
-    for (const m of [...S.rems].sort((a, b) => a.at - b.at)) { const r = row(56); cell(r, m.title, when(m.at), { w: 80 }); small(r, "Weg", async () => { S.rems = S.rems.filter(x => x !== m); draw(); await save(); }); }
+    for (const m of [...S.rems].sort((a, b) => a.at - b.at)) { const r = row(56); cell(r, m.title, when(m.at), { w: 88 }); cell(r, "›", null, { w: 12, right: true }); r.onSelect = async () => {
+      const a = new Alert(); a.title = m.title; a.message = when(m.at); a.addDestructiveAction("Verwijderen"); a.addCancelAction("Sluiten");
+      if (await a.presentAlert() !== 0) return;
+      S.rems = S.rems.filter(x => x.id !== m.id); draw(); await save();
+    }; }
     button("Toevoegen", () => add());
   }
   const sw = (t, on, f, col) => { const r = row(52); if (col) cell(r, "●", null, { w: 6, color: col }); cell(r, t, null, { w: 74 }); cell(r, on ? "Aan" : "Uit", null, { w: 20, right: true, color: on ? P.ink : P.soft }); r.onSelect = async () => { f(); draw(); await save(); }; };
@@ -684,10 +718,9 @@ async function openApp() {
   function draw() {
     if (!open) return;
     if (screen === "timer" && !S.timer) screen = "home";
-    P = screen === "timer" || Device.isUsingDarkAppearance() ? DARK : LIGHT;
-    if (screen === "timer") P = { ...DARK, bg: "#1b222d", card: "#2a3341" };
     table.removeAllRows();
-    ({ home, timer, finished, all, set: settings, cals: calendars })[screen]();
+    ({ home, timer, finished, all, set: settings, cals: calendars, task, time })[screen]();
+    row(700); // Wit tot onderaan, ook als de iPhone op donker staat.
     if (shown) table.reload();
   }
 
@@ -710,19 +743,6 @@ async function openApp() {
     if (await a.presentAlert() !== 0) return;
     const x = a.textFieldValue(0).trim(); if (x) S.step[estKey(t.title)] = x; else delete S.step[estKey(t.title)];
     draw(); await save();
-  }
-  async function editTask(t) {
-    const a = new Alert(), list = []; a.title = t.title;
-    const opt = (label, f) => { a.addAction(label); list.push(f); };
-    if (S.tasks[0] !== t) opt("Als eerste doen", async () => { S.tasks = [t, ...S.tasks.filter(x => x !== t)]; S.order = S.tasks.map(x => x.id); draw(); await save(); });
-    opt("Tijd aanpassen", async () => {
-      const q = new Alert(), T = [5, 10, 15, 20, 30, 45, 60, 90]; q.title = "Hoe lang denk je?"; T.forEach(n => q.addAction(du(n))); q.addCancelAction("Annuleren");
-      const n = await q.presentSheet(); if (n < 0) return; t.dur = T[n]; S.est[estKey(t.title)] = t.dur; draw(); await save();
-    });
-    if (S.level > 1) opt("Eerste stap", () => askStep(t));
-    a.addDestructiveAction("Verwijderen"); list.push(async () => { S.tasks = S.tasks.filter(x => x !== t); if (S.timer && S.timer.id === t.id) S.timer = null; draw(); await change({ op: "weg", id: t.id }); });
-    a.addCancelAction("Annuleren");
-    const i = await a.presentSheet(); if (i >= 0) await list[i]();
   }
   async function begin(t, five) {
     if (!S.timer) {
@@ -801,7 +821,7 @@ async function openApp() {
 }
 
 // Tekening van iemand die meewerkt tijdens de timer.
-const SCENE = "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";
+const SCENE = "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";
 
 // ---------- start ----------
 if (String(args.shortcutParameter || "").trim().toLowerCase() === "bezig") {
