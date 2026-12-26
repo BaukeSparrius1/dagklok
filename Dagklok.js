@@ -2,13 +2,13 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: deep-gray; icon-glyph: clock;
 
-// Versie 9
+// Versie 10
 // Dagklok: je dag als klok, op je toegangsscherm, je beginscherm en groot in beeld.
 // Afspraken komen uit de agenda van deze iPhone, taken eventueel uit je eigen Google Tasks.
 // Herinneringen blijven op deze iPhone.
 // Widgetparameter "start" maakt van een widget een startknop.
 
-const VERSIE = 9;
+const VERSIE = 10;
 const BRON = "https://raw.githubusercontent.com/BaukeSparrius1/dagklok/main/Dagklok.js";
 const MIN = 60000;
 const fm = FileManager.local();
@@ -444,6 +444,14 @@ function miniDisc(size, min, pal) {
   p.closeSubpath(); c.addPath(p); c.setFillColor(new Color(pal.hot)); c.fillPath();
   return c.getImage();
 }
+// Schakelaar tussen twee schermen, met het gekozen scherm in wit.
+function tabs(w, h, names, on, pal) {
+  const c = new DrawContext(), n = w / names.length; c.size = new Size(w, h); c.opaque = false; c.respectScreenScale = true; c.setTextAlignedCenter();
+  const pill = (x, y, a, b, q, color) => { const p = new Path(); p.addRoundedRect(new Rect(x, y, a, b), q, q); c.addPath(p); c.setFillColor(new Color(color)); c.fillPath(); };
+  pill(0, 0, w, h, 12, "#e4e4df"); pill(on * n + 3, 3, n - 6, h - 6, 10, pal.bg);
+  names.forEach((t, i) => { c.setFont(i === on ? Font.boldSystemFont(16) : Font.semiboldSystemFont(16)); c.setTextColor(new Color(i === on ? pal.ink : pal.soft)); c.drawTextInRect(t, new Rect(i * n, h / 2 - 10.5, n, 23)); });
+  return c.getImage();
+}
 function block(w, h, color, label, ink) {
   const c = new DrawContext(); c.size = new Size(w, h); c.opaque = false; c.respectScreenScale = true;
   const p = new Path(), q = Math.min(14, w / 2, h / 2); p.addRoundedRect(new Rect(0, 0, w, h), q, q); c.addPath(p); c.setFillColor(new Color(color)); c.fillPath();
@@ -546,7 +554,10 @@ async function openApp() {
   // ---- bouwstenen ----
   // De app is altijd licht. Knoppen zijn hele rijen, want Scriptable maakt losse knoppen in een rij altijd blauw.
   const P = LIGHT;
-  const row = (h, bg) => { const r = new UITableRow(); r.height = h; r.cellSpacing = 8; r.dismissOnSelect = false; r.backgroundColor = new Color(bg || P.bg); table.addRow(r); return r; };
+  // Een aangetikte rij blijft geselecteerd en reageert dan niet op een tweede tik. Opnieuw tekenen heft dat op.
+  const tap = (r, f) => { r.onSelect = async () => { draw(); try { await f(); } catch (e) { logError(e); } draw(); }; };
+  let used = 0, rows = [], trail = [];
+  const row = (h, bg) => { const r = new UITableRow(); r.height = h; used += h; r.cellSpacing = 8; r.dismissOnSelect = false; r.backgroundColor = new Color(bg || P.bg); table.addRow(r); rows.push(r); return r; };
   const cell = (r, title, sub, o = {}) => {
     const c = sub ? r.addText(title, sub) : r.addText(title);
     c.titleFont = o.font || Font.semiboldSystemFont(17); c.titleColor = new Color(o.color || P.ink);
@@ -560,18 +571,28 @@ async function openApp() {
   const picture = (img, h, bg) => { const c = row(h, bg).addImage(img); c.centerAligned(); };
   const wide = Math.min(420, Device.screenSize().width - 40);
   const button = (t, f, main, h) => {
-    if (main) { const r = row(68, h), c = r.addImage(block(wide, 56, P.ink, t, P.bg)); c.centerAligned(); r.onSelect = f; return; }
-    const r = row(h || 50); cell(r, t, null, { center: true, font: Font.semiboldSystemFont(16) }); r.onSelect = f;
+    if (main) { const r = row(68, h), c = r.addImage(block(wide, 56, P.ink, t, P.bg)); c.centerAligned(); tap(r, f); return; }
+    const r = row(h || 50); cell(r, t, null, { center: true, font: Font.semiboldSystemFont(16) }); tap(r, f); 
   };
-  const choice = (t, value, f, o = {}) => { const r = row(o.h || 52, o.bg); cell(r, t, o.sub, { w: 60, font: o.font }); cell(r, value, null, { w: 40, right: true, font: o.valueFont || Font.semiboldSystemFont(17), color: o.valueColor }); r.onSelect = f; };
+  const choice = (t, value, f, o = {}) => { const r = row(o.h || 52, o.bg); cell(r, t, o.sub, { w: 60, font: o.font }); cell(r, value, null, { w: 40, right: true, font: o.valueFont || Font.semiboldSystemFont(17), color: o.valueColor }); tap(r, f); };
   const head = t => line(t, { font: Font.boldSystemFont(20), h: 50 });
-  const open1 = t => { picked = t.id; go("task"); };
-  const go = to => { screen = to; draw(); };
+  // Klok en Overzicht zijn de twee hoofdschermen. Alles daaronder opent met into() en sluit met back().
+  const go = to => { trail = []; screen = to; draw(); };
+  const into = to => { trail.push(screen); screen = to; draw(); };
+  const back = () => { screen = trail.pop() || "home"; draw(); };
+  const open1 = t => { picked = t.id; into("task"); };
+  const backRow = title => { const r = row(54); cell(r, "‹  Terug", null, { w: 30, font: Font.semiboldSystemFont(17) }); cell(r, title, null, { w: 40, center: true, font: Font.boldSystemFont(17) }); cell(r, " ", null, { w: 30 }); tap(r, back); };
+  const header = () => {
+    const c = row(58).addImage(tabs(wide, 42, ["Klok", "Overzicht"], screen === "home" ? 0 : 1, P)); c.centerAligned();
+    tap(rows[rows.length - 1], () => go(screen === "home" ? "all" : "home"));
+    const top = row(42), naam = dayName(new Date());
+    cell(top, naam[0].toUpperCase() + naam.slice(1), null, { w: 64, font: Font.boldSystemFont(19) }); cell(top, "Instellingen", null, { w: 36, right: true, font: Font.semiboldSystemFont(16) }); tap(top, () => into("set"));
+  };
 
   // ---- schermen ----
   function home() {
-    const v = view(S, cal), top = row(48), naam = dayName(new Date());
-    cell(top, naam[0].toUpperCase() + naam.slice(1), null, { w: 64, font: Font.boldSystemFont(19) }); cell(top, "Instellingen", null, { w: 36, right: true, font: Font.semiboldSystemFont(16) }); top.onSelect = () => go("set");
+    const v = view(S, cal);
+    header();
     if (note) line(note, { h: 60, color: P.hot, font: Font.semiboldSystemFont(15) });
     if (cal.ok === false) line("Je agenda is nog niet zichtbaar.", { sub: "Ga naar Instellingen, Apps, Scriptable en zet Agenda op volledige toegang.", h: 76, color: P.hot });
     picture(bigClock(316, S.mode, v, P), 324);
@@ -583,21 +604,22 @@ async function openApp() {
       const gap = v.next && !v.cur ? Math.floor((v.next.s - v.now) / MIN) : 1e9, r = row(72, P.card);
       const c = r.addImage(miniDisc(48, t.dur, P)); c.widthWeight = 17; c.leftAligned();
       cell(r, t.title, step ? "Eerste stap: " + step : t.dur > gap ? "Je hebt nog " + du(gap) + " tot " + v.next.title + "." : "Begin je nu, dan ben je klaar om " + hm(new Date(v.now + t.dur * MIN)) + ".", { w: 83, font: Font.boldSystemFont(20) });
-      r.onSelect = () => open1(t);
-      choice(S.hist[t.title] ? "Vorige keer: " + S.hist[t.title] + " min" : "Hoe lang denk je?", du(t.dur) + "  ›", () => { picked = t.id; go("time"); }, { bg: P.card, font: Font.systemFont(16), valueFont: Font.boldSystemFont(18) });
+      tap(r, () => open1(t));
+      choice(S.hist[t.title] ? "Vorige keer: " + S.hist[t.title] + " min" : "Hoe lang denk je?", du(t.dur) + "  ›", () => { picked = t.id; into("time"); }, { bg: P.card, font: Font.systemFont(16), valueFont: Font.boldSystemFont(18) });
       button("Start", () => begin(t), true, P.card);
-      const more = (t, f) => { const r = row(44, P.card); cell(r, t, null, { center: true, font: Font.semiboldSystemFont(16) }); r.onSelect = f; };
+      const more = (t, f) => { const r = row(44, P.card); cell(r, t, null, { center: true, font: Font.semiboldSystemFont(16) }); tap(r, f); };
       if (S.level > 1 && t.dur > 5) more("Alleen 5 minuten", () => begin(t, true));
       if (L.length > 1) more("Andere taak", async () => { S.tasks = [...S.tasks.filter(x => x !== t), t]; S.order = S.tasks.map(x => x.id); draw(); await save(); });
     }
-    row(6); choice("Overzicht", "›", () => go("all")); choice("Toevoegen", "+", () => add());
+    row(6); choice("Toevoegen", "+", () => add());
   }
   function taskRow(t, bg) {
     const r = row(60, bg), c = r.addImage(miniDisc(34, t.dur, P)); c.widthWeight = 13; c.leftAligned();
     cell(r, t.title, du(t.dur) + (t.day ? ", voor " + dayName(dd(t.day)) : ""), { w: 77 }); cell(r, "›", null, { w: 10, right: true });
-    r.onSelect = () => open1(t);
+    tap(r, () => open1(t));
   }
   function timer() {
+    const top = row(44); cell(top, "‹  Klok", null, { font: Font.semiboldSystemFont(17) }); tap(top, () => go("home"));
     const T = S.timer, r = T.est - el() / MIN, bg = P.bg;
     line(T.title, { center: true, font: Font.boldSystemFont(23), h: 56, bg });
     const step = S.level > 1 && S.step[estKey(T.title)];
@@ -611,7 +633,6 @@ async function openApp() {
     button("5 min erbij", async () => { T.est = Math.max(T.est, Math.ceil(el() / MIN)) + 5; draw(); await save(); }, false, 46);
     button(T.since ? "Pauze" : "Verder", async () => { if (T.since) { T.acc = el(); T.since = 0; } else T.since = Date.now(); draw(); await save(); }, false, 46);
     button(T.small ? "Genoeg voor nu" : "Stoppen", async () => { S.timer = null; go("home"); await save(); }, false, 46);
-    button("Terug naar de klok", () => go("home"), false, 46);
   }
   function finished() {
     line("Gedaan: " + result.title, { center: true, font: Font.boldSystemFont(24), h: 90 });
@@ -628,39 +649,41 @@ async function openApp() {
   // Alles over één taak, bereikbaar door erop te tikken.
   const theTask = () => S.tasks.find(t => t.id === picked);
   function task() {
-    const t = theTask(); if (!t) { screen = "all"; return all(); }
-    button("Terug naar het overzicht", () => go("all"));
+    const t = theTask(); if (!t) { trail = []; screen = "all"; return all(); }
+    backRow("Taak");
     picture(miniDisc(120, t.dur, P), 140);
     line(t.title, { center: true, font: Font.boldSystemFont(23), h: 44 });
     if (t.day) line("voor " + dayName(dd(t.day)), { center: true, color: P.soft, font: Font.systemFont(16), h: 30 });
     if (!S.timer) button("Start", () => begin(t), true);
-    choice("Hoe lang denk je?", du(t.dur) + "  ›", () => go("time"));
+    choice("Hoe lang denk je?", du(t.dur) + "  ›", () => into("time"));
     if (S.level > 1) choice("Eerste stap", "›", () => askStep(t), { sub: S.step[estKey(t.title)] || "Nog niet gekozen", h: 60 });
     if (S.tasks[0] !== t) choice("Als eerste doen", "›", async () => { S.tasks = [t, ...S.tasks.filter(x => x !== t)]; S.order = S.tasks.map(x => x.id); go("home"); await save(); });
     const r = row(52); cell(r, "Verwijderen", null, { color: P.hot });
-    r.onSelect = async () => {
+    tap(r, async () => {
       const a = new Alert(); a.title = "Taak verwijderen?"; a.message = t.title; a.addDestructiveAction("Verwijderen"); a.addCancelAction("Annuleren");
       if (await a.presentAlert() !== 0) return;
       S.tasks = S.tasks.filter(x => x.id !== t.id); if (S.timer && S.timer.id === t.id) S.timer = null;
-      go("all"); await change({ op: "weg", id: t.id });
-    };
+      back(); await change({ op: "weg", id: t.id });
+    });
   }
   function time() {
-    const t = theTask(); if (!t) { screen = "home"; return home(); }
+    const t = theTask(); if (!t) { trail = []; screen = "home"; return home(); }
+    backRow("Tijd");
     line("Hoe lang denk je?", { sub: t.title, h: 68, font: Font.boldSystemFont(22) });
     for (const n of [...new Set([5, 10, 15, 20, 25, 30, 45, 60, 90, 120, t.dur])].sort((a, b) => a - b)) {
       const on = n === t.dur, r = row(54, on ? P.card : P.bg), c = r.addImage(miniDisc(38, n, P)); c.widthWeight = 15; c.leftAligned();
       cell(r, du(n), null, { w: 65, font: on ? Font.boldSystemFont(19) : Font.mediumSystemFont(18) }); cell(r, on ? "●" : "", null, { w: 20, right: true, color: P.hot });
-      r.onSelect = async () => { t.dur = n; S.est[estKey(t.title)] = n; go(S.tasks[0] === t && !S.timer ? "home" : "task"); await save(); };
+      tap(r, async () => { t.dur = n; S.est[estKey(t.title)] = n; back(); await save(); });
     }
   }
   function all() {
-    button("Terug naar de klok", () => go("home"));
+    header();
     if (linkError) line("Google Tasks is niet bereikbaar.", { sub: "Ik probeer het vanzelf opnieuw. " + linkError, h: 84, color: P.hot });
     else if (S.url) line("Deze taken staan ook in Google Tasks.", { h: 40, font: Font.systemFont(14), color: P.soft });
     const L = S.tasks.filter(t => !t.day || t.day <= today()), later = S.tasks.filter(t => !L.includes(t));
     line("Taken", { font: Font.boldSystemFont(20), h: 58, sub: L.length ? "Samen " + du(L.reduce((n, t) => n + t.dur, 0)) + ". Tik op een taak om te beginnen." : "Er staat niets open." });
     L.forEach(t => taskRow(t));
+    choice("Toevoegen", "+", () => add());
     if (later.length) { head("Taken voor later"); later.forEach(t => taskRow(t)); }
     // Vandaag onder elkaar. Hoe langer iets duurt, hoe hoger het blok.
     head("De rest van je dag");
@@ -680,37 +703,36 @@ async function openApp() {
     }
     if (cal.ok) part(46, P.day, at === now ? "nu" : hm(new Date(at)), "De rest is vrij", null, true);
     if (S.rems.length) head("Herinneringen");
-    for (const m of [...S.rems].sort((a, b) => a.at - b.at)) { const r = row(56); cell(r, m.title, when(m.at), { w: 88 }); cell(r, "›", null, { w: 12, right: true }); r.onSelect = async () => {
+    for (const m of [...S.rems].sort((a, b) => a.at - b.at)) { const r = row(56); cell(r, m.title, when(m.at), { w: 88 }); cell(r, "›", null, { w: 12, right: true }); tap(r, async () => {
       const a = new Alert(); a.title = m.title; a.message = when(m.at); a.addDestructiveAction("Verwijderen"); a.addCancelAction("Sluiten");
       if (await a.presentAlert() !== 0) return;
       S.rems = S.rems.filter(x => x.id !== m.id); draw(); await save();
-    }; }
-    button("Toevoegen", () => add());
+    }); }
   }
-  const sw = (t, on, f, col) => { const r = row(52); if (col) cell(r, "●", null, { w: 6, color: col }); cell(r, t, null, { w: 74 }); cell(r, on ? "Aan" : "Uit", null, { w: 20, right: true, color: on ? P.ink : P.soft }); r.onSelect = async () => { f(); draw(); await save(); }; };
+  const sw = (t, on, f, col) => { const r = row(52); if (col) cell(r, "●", null, { w: 6, color: col }); cell(r, t, null, { w: 74 }); cell(r, on ? "Aan" : "Uit", null, { w: 20, right: true, color: on ? P.ink : P.soft }); tap(r, async () => { f(); draw(); await save(); }); };
   function settings() {
-    button("Terug naar de klok", () => go("home"));
+    backRow("Instellingen");
     head("Hoeveel hulp wil je om te beginnen?");
     LEVELS.forEach(([t, sub], i) => {
       const on = S.level === i, r = row(64, on ? P.card : P.bg);
       cell(r, on ? "●" : "○", null, { w: 9, color: on ? P.hot : P.soft, font: Font.boldSystemFont(20) }); cell(r, t, sub, { w: 91 });
-      r.onSelect = async () => { S.level = i; S.mate = i > 0; draw(); await save(); };
+      tap(r, async () => { S.level = i; S.mate = i > 0; draw(); await save(); });
     });
     if (S.level) {
-      const r = row(56); cell(r, "Seintjes tussen", null, { w: 50 }); cell(r, hm(new Date(2026, 0, 1, 0, S.from)) + " en " + hm(new Date(2026, 0, 1, 0, S.to)), null, { w: 50, right: true }); r.onSelect = hours;
+      const r = row(56); cell(r, "Seintjes tussen", null, { w: 50 }); cell(r, hm(new Date(2026, 0, 1, 0, S.from)) + " en " + hm(new Date(2026, 0, 1, 0, S.to)), null, { w: 50, right: true }); tap(r, hours);
       sw("Vandaag even geen seintjes", S.quiet === today(), () => { S.quiet = S.quiet === today() ? null : today(); });
     }
     sw("Gezelschap bij de timer", S.mate, () => { S.mate = !S.mate; });
     head("De klok");
-    const m = row(52); cell(m, "Laat zien", null, { w: 50 }); cell(m, S.mode === 24 ? "Hele dag" : "Komende 12 uur", null, { w: 50, right: true }); m.onSelect = async () => { S.mode = S.mode === 24 ? 12 : 24; draw(); await save(); };
-    const c = row(52); cell(c, "Agenda's kiezen", null, { w: 80 }); cell(c, "›", null, { w: 20, right: true, color: P.soft }); c.onSelect = () => go("cals");
+    const m = row(52); cell(m, "Laat zien", null, { w: 50 }); cell(m, S.mode === 24 ? "Hele dag" : "Komende 12 uur", null, { w: 50, right: true }); tap(m, async () => { S.mode = S.mode === 24 ? 12 : 24; draw(); await save(); });
+    const c = row(52); cell(c, "Agenda's kiezen", null, { w: 80 }); cell(c, "›", null, { w: 20, right: true, color: P.soft }); tap(c, () => into("cals"));
     head("Meer");
     sw("Afleidende apps tegenhouden", S.guard, () => { S.guard = !S.guard; });
     button(S.url ? "Google Tasks ontkoppelen" : "Google Tasks koppelen", connect);
     button("Bijwerken (je hebt versie " + VERSIE + ")", update);
   }
   function calendars() {
-    button("Terug naar instellingen", () => go("set"));
+    backRow("Agenda's");
     head("Welke agenda's wil je zien?");
     if (!cal.cals.length) line("Geen agenda's gevonden.", { color: P.soft });
     for (const c of cal.cals) sw(c.title, !S.hide.includes(c.id), () => { S.hide = S.hide.includes(c.id) ? S.hide.filter(x => x !== c.id) : [...S.hide, c.id]; }, c.color);
@@ -718,9 +740,10 @@ async function openApp() {
   function draw() {
     if (!open) return;
     if (screen === "timer" && !S.timer) screen = "home";
-    table.removeAllRows();
+    table.removeAllRows(); used = 0; rows = [];
     ({ home, timer, finished, all, set: settings, cals: calendars, task, time })[screen]();
-    row(700); // Wit tot onderaan, ook als de iPhone op donker staat.
+    // Wit tot onderaan, ook als de iPhone op donker staat. Niet hoger dan het scherm, zodat een kort scherm bovenaan begint.
+    row(Math.max(40, Device.screenSize().height - 100 - used));
     if (shown) table.reload();
   }
 
@@ -765,7 +788,7 @@ async function openApp() {
     a.addCancelAction("Annuleren");
     const i = await a.presentAlert(); if (i < 0) return;
     const kind = kinds[i], r = parse(a.textFieldValue(0));
-    if (!r.title) return tell("Typ ook wat het is.");
+    if (!r.title) return a.textFieldValue(0).trim() ? tell("Typ ook wat het is.") : undefined;
     if (kind === "task") {
       const t = { id: uid(), title: r.title, dur: Math.min(240, Math.max(1, r.dur || S.est[estKey(r.title)] || 15)) };
       S.est[estKey(t.title)] = t.dur; S.tasks.push(t); draw(); await change({ op: "nieuw", ref: t.id, titel: t.title });
