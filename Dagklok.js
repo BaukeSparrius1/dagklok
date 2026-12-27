@@ -2,13 +2,13 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: deep-gray; icon-glyph: clock;
 
-// Versie 11
+// Versie 12
 // Dagklok: je dag als klok, op je toegangsscherm, je beginscherm en groot in beeld.
 // Afspraken komen uit de agenda van deze iPhone, taken eventueel uit je eigen Google Tasks.
 // Herinneringen blijven op deze iPhone.
 // Widgetparameter "start" maakt van een widget een startknop.
 
-const VERSIE = 11;
+const VERSIE = 12;
 const BRON = "https://raw.githubusercontent.com/BaukeSparrius1/dagklok/main/Dagklok.js";
 const MIN = 60000;
 const fm = FileManager.local();
@@ -479,16 +479,17 @@ function disc(size, rem, pal) {
 async function openApp() {
   let action = (args.queryParameters && args.queryParameters.actie) || "";
   if (!action && String(args.widgetParameter || "").trim().toLowerCase() === "start") action = "start";
-  const S = load(), table = new UITable();
-  let cal = { ok: null, cals: [], events: [] }, screen = "home", result = null, note = "", told = false, open = true, shown = false, picked = null;
+  const S = load();
+  let table = new UITable();
+  let cal = { ok: null, cals: [], events: [] }, screen = "home", result = null, note = "", told = false, shown = false, latest = null, picked = null;
   S.rems = S.rems.filter(r => r.at > Date.now());
   const el = () => S.timer.acc + (S.timer.since ? Date.now() - S.timer.since : 0);
 
   // Achter elkaar, zodat een oude planning nooit een nieuwe overschrijft.
-  let queue = Promise.resolve();
+  let planning = Promise.resolve();
   async function save() {
     store(S);
-    try { const job = queue.then(() => syncNotifications(S, cal.events)); queue = job.catch(() => {}); await job; } catch (e) {
+    try { const job = planning.then(() => syncNotifications(S, cal.events)); planning = job.catch(() => {}); await job; } catch (e) {
       logError(e);
       if (!told) { told = true; note = "Meldingen lukken nog niet. Zet ze aan bij Instellingen, Scriptable."; draw(); }
     }
@@ -497,7 +498,7 @@ async function openApp() {
 
   // Google Tasks: wijzigingen staan in de wachtrij tot ze zijn aangekomen, ook zonder internet.
   let busy = false, again = false, linkError = "";
-  async function pull() {
+  async function pull(now) {
     if (!S.url) return;
     if (busy) { again = true; return; }
     busy = true; const before = JSON.stringify(S.tasks);
@@ -505,6 +506,7 @@ async function openApp() {
       do {
         again = false;
         const sent = S.queue.length, url = S.url, got = await askGoogle(url, S.queue.slice(0, sent), 25);
+        if (!now) await idle; // niet de lijst vervangen terwijl er net een taak is aangetikt
         if (S.url !== url) break;
         S.queue = S.queue.slice(sent);
         const real = id => got.nieuw[id] || id;
@@ -519,13 +521,14 @@ async function openApp() {
     busy = false; draw();
     if (JSON.stringify(S.tasks) === before) store(S); else await save();
   }
-  async function change(a) {
+  function change(a) {
     if (S.url) S.queue.push(a);
-    await save(); pull().catch(logError);
+    save(); pull().catch(logError);
   }
   async function update() {
     let u;
-    try { u = await fetchUpdate(); } catch (e) { logError(e); return tell("Bijwerken lukt nu niet.\n" + (e.message || e)); }
+    const job = latest || fetchUpdate(); latest = null;
+    try { u = await job; } catch (e) { logError(e); return tell("Bijwerken lukt nu niet.\n" + (e.message || e)); }
     if (u.versie <= VERSIE) return tell("Je hebt al de nieuwste versie (" + VERSIE + ").");
     const a = new Alert(); a.title = "Versie " + u.versie + " staat klaar"; a.message = "Je hebt nu versie " + VERSIE + ". Je taken en instellingen blijven staan.";
     a.addAction("Bijwerken"); a.addCancelAction("Niet nu");
@@ -537,7 +540,7 @@ async function openApp() {
     if (S.url) {
       const q = new Alert(); q.title = "Google Tasks ontkoppelen?"; q.message = "Je taken blijven in Google Tasks en in Dagklok staan, maar worden niet meer bijgewerkt." + (S.queue.length ? "\n\nWijzigingen die nog niet zijn verstuurd, komen niet meer in Google Tasks." : "");
       q.addDestructiveAction("Ontkoppelen"); q.addCancelAction("Annuleren");
-      if (await q.presentAlert() === 0) { S.url = null; S.queue = []; linkError = ""; draw(); await save(); }
+      if (await q.presentAlert() === 0) { S.url = null; S.queue = []; linkError = ""; save(); }
       return;
     }
     const a = new Alert(); a.title = "Google Tasks koppelen"; a.message = "Plak hier de link van je eigen Google-script. Hoe je die maakt, staat op de installatiepagina.";
@@ -548,22 +551,16 @@ async function openApp() {
     try { await askGoogle(m[0], [], 40); } catch (e) { logError(e); return tell("Koppelen lukt nog niet.\n" + (e.message || e)); }
     S.url = m[0]; S.queue = S.tasks.map(t => ({ op: "nieuw", ref: t.id, titel: t.title }));
     for (const t of S.tasks) S.est[estKey(t.title)] = t.dur;
-    await save(); await pull(); await tell("Gekoppeld. Je taken staan nu ook in Google Tasks, in de lijst Mijn taken.");
+    save(); await pull(true); await tell("Gekoppeld. Je taken staan nu ook in Google Tasks, in de lijst Mijn taken.");
   }
 
   // ---- bouwstenen ----
   // De app is altijd licht. Knoppen zijn hele rijen, want Scriptable maakt losse knoppen in een rij altijd blauw.
   const P = LIGHT;
-  // Tik je een venster weg zonder knop, dan geeft Scriptable soms nooit antwoord. Daarom wacht de lijst nergens op:
-  // de tik is meteen klaar, de actie start los daarvan, en zolang die loopt wordt de lijst steeds ververst.
-  const timers = new Set();
-  const later = (ms, f) => { const t = Timer.schedule(ms, false, () => { timers.delete(t); if (open) f(); }); timers.add(t); };
-  let turn = 0;
-  const tap = (r, f) => { r.onSelect = () => {
-    const mine = ++turn; let ready = false;
-    const refresh = () => { draw(); if (!ready && mine === turn) later(1500, refresh); };
-    later(50, async () => { later(400, refresh); try { await f(); } catch (e) { logError(e); } ready = true; draw(); });
-  }; };
+  // Elke tik sluit het scherm. Pas daarna gebeurt de actie, en dan komt er een nieuw scherm. Zie de lus onderaan.
+  // Zo staat er nooit een venster over een lijst heen en blijft er niets vasthangen.
+  let chosen = null, idle = Promise.resolve(), release = () => {};
+  const tap = (r, f) => { r.dismissOnSelect = true; r.onSelect = () => { if (chosen) return; chosen = f; idle = new Promise(done => { release = done; }); }; };
   let used = 0, rows = [], trail = [];
   const row = (h, bg) => { const r = new UITableRow(); r.height = h; used += h; r.cellSpacing = 8; r.dismissOnSelect = false; r.backgroundColor = new Color(bg || P.bg); table.addRow(r); rows.push(r); return r; };
   const cell = (r, title, sub, o = {}) => {
@@ -617,7 +614,7 @@ async function openApp() {
       button("Start", () => begin(t), true, P.card);
       const more = (t, f) => { const r = row(44, P.card); cell(r, t, null, { center: true, font: Font.semiboldSystemFont(16) }); tap(r, f); };
       if (S.level > 1 && t.dur > 5) more("Alleen 5 minuten", () => begin(t, true));
-      if (L.length > 1) more("Andere taak", async () => { S.tasks = [...S.tasks.filter(x => x !== t), t]; S.order = S.tasks.map(x => x.id); draw(); await save(); });
+      if (L.length > 1) more("Andere taak", async () => { S.tasks = [...S.tasks.filter(x => x !== t), t]; S.order = S.tasks.map(x => x.id); draw(); save(); });
     }
     row(6); choice("Toevoegen", "+", () => into("new"));
   }
@@ -638,9 +635,9 @@ async function openApp() {
     if (S.level > 1 && T.since) { const p = 1 - r / T.est; line(p < 0.25 ? "Je bent begonnen. Dat is vaak het lastigste." : p < 0.75 ? "Goed bezig. Blijf bij dit ene ding." : p < 1 ? "Bijna. Rond het rustig af." : "Allebei is goed.", { center: true, font: Font.mediumSystemFont(16), h: 34, bg }); }
     if (S.mate) picture(Image.fromData(Data.fromBase64String(SCENE)), 170, bg);
     button("Klaar", done, true, bg);
-    button("5 min erbij", async () => { T.est = Math.max(T.est, Math.ceil(el() / MIN)) + 5; draw(); await save(); }, false, 46);
-    button(T.since ? "Pauze" : "Verder", async () => { if (T.since) { T.acc = el(); T.since = 0; } else T.since = Date.now(); draw(); await save(); }, false, 46);
-    button(T.small ? "Genoeg voor nu" : "Stoppen", async () => { S.timer = null; go("home"); await save(); }, false, 46);
+    button("5 min erbij", async () => { T.est = Math.max(T.est, Math.ceil(el() / MIN)) + 5; draw(); save(); }, false, 46);
+    button(T.since ? "Pauze" : "Verder", async () => { if (T.since) { T.acc = el(); T.since = 0; } else T.since = Date.now(); draw(); save(); }, false, 46);
+    button(T.small ? "Genoeg voor nu" : "Stoppen", async () => { S.timer = null; go("home"); save(); }, false, 46);
   }
   function finished() {
     line("Gedaan: " + result.title, { center: true, font: Font.boldSystemFont(24), h: 90 });
@@ -680,13 +677,13 @@ async function openApp() {
     if (!S.timer) button("Start", () => begin(t), true);
     choice("Hoe lang denk je?", du(t.dur) + "  ›", () => into("time"));
     if (S.level > 1) choice("Eerste stap", "›", () => askStep(t), { sub: S.step[estKey(t.title)] || "Nog niet gekozen", h: 60 });
-    if (S.tasks[0] !== t) choice("Als eerste doen", "›", async () => { S.tasks = [t, ...S.tasks.filter(x => x !== t)]; S.order = S.tasks.map(x => x.id); go("home"); await save(); });
+    if (S.tasks[0] !== t) choice("Als eerste doen", "›", async () => { S.tasks = [t, ...S.tasks.filter(x => x !== t)]; S.order = S.tasks.map(x => x.id); go("home"); save(); });
     const r = row(52); cell(r, "Verwijderen", null, { color: P.hot });
     tap(r, async () => {
       const a = new Alert(); a.title = "Taak verwijderen?"; a.message = t.title; a.addDestructiveAction("Verwijderen"); a.addCancelAction("Annuleren");
       if (await a.presentAlert() !== 0) return;
       S.tasks = S.tasks.filter(x => x.id !== t.id); if (S.timer && S.timer.id === t.id) S.timer = null;
-      back(); await change({ op: "weg", id: t.id });
+      back(); change({ op: "weg", id: t.id });
     });
   }
   function time() {
@@ -696,7 +693,7 @@ async function openApp() {
     for (const n of [...new Set([5, 10, 15, 20, 25, 30, 45, 60, 90, 120, t.dur])].sort((a, b) => a - b)) {
       const on = n === t.dur, r = row(54, on ? P.card : P.bg), c = r.addImage(miniDisc(38, n, P)); c.widthWeight = 15; c.leftAligned();
       cell(r, du(n), null, { w: 65, font: on ? Font.boldSystemFont(19) : Font.mediumSystemFont(18) }); cell(r, on ? "●" : "", null, { w: 20, right: true, color: P.hot });
-      tap(r, async () => { t.dur = n; S.est[estKey(t.title)] = n; back(); await save(); });
+      tap(r, async () => { t.dur = n; S.est[estKey(t.title)] = n; back(); save(); });
     }
   }
   function all() {
@@ -729,17 +726,19 @@ async function openApp() {
     for (const m of [...S.rems].sort((a, b) => a.at - b.at)) { const r = row(56); cell(r, m.title, when(m.at), { w: 88 }); cell(r, "›", null, { w: 12, right: true }); tap(r, async () => {
       const a = new Alert(); a.title = m.title; a.message = when(m.at); a.addDestructiveAction("Verwijderen"); a.addCancelAction("Sluiten");
       if (await a.presentAlert() !== 0) return;
-      S.rems = S.rems.filter(x => x.id !== m.id); draw(); await save();
+      S.rems = S.rems.filter(x => x.id !== m.id); draw(); save();
     }); }
   }
-  const sw = (t, on, f, col) => { const r = row(52); if (col) cell(r, "●", null, { w: 6, color: col }); cell(r, t, null, { w: 74 }); cell(r, on ? "Aan" : "Uit", null, { w: 20, right: true, color: on ? P.ink : P.soft }); tap(r, async () => { f(); draw(); await save(); }); };
+  const sw = (t, on, f, col) => { const r = row(52); if (col) cell(r, "●", null, { w: 6, color: col }); cell(r, t, null, { w: 74 }); cell(r, on ? "Aan" : "Uit", null, { w: 20, right: true, color: on ? P.ink : P.soft }); tap(r, async () => { f(); draw(); save(); }); };
   function settings() {
+    // Alvast ophalen, dan hoef je na een tik op Bijwerken niet te wachten.
+    if (!latest) { latest = fetchUpdate(); latest.catch(() => {}); }
     backRow("Instellingen");
     head("Hoeveel hulp wil je om te beginnen?");
     LEVELS.forEach(([t, sub], i) => {
       const on = S.level === i, r = row(64, on ? P.card : P.bg);
       cell(r, on ? "●" : "○", null, { w: 9, color: on ? P.hot : P.soft, font: Font.boldSystemFont(20) }); cell(r, t, sub, { w: 91 });
-      tap(r, async () => { S.level = i; S.mate = i > 0; draw(); await save(); });
+      tap(r, async () => { S.level = i; S.mate = i > 0; draw(); save(); });
     });
     if (S.level) {
       const r = row(56); cell(r, "Seintjes tussen", null, { w: 50 }); cell(r, hm(new Date(2026, 0, 1, 0, S.from)) + " en " + hm(new Date(2026, 0, 1, 0, S.to)), null, { w: 50, right: true }); tap(r, hours);
@@ -747,7 +746,7 @@ async function openApp() {
     }
     sw("Gezelschap bij de timer", S.mate, () => { S.mate = !S.mate; });
     head("De klok");
-    const m = row(52); cell(m, "Laat zien", null, { w: 50 }); cell(m, S.mode === 24 ? "Hele dag" : "Komende 12 uur", null, { w: 50, right: true }); tap(m, async () => { S.mode = S.mode === 24 ? 12 : 24; draw(); await save(); });
+    const m = row(52); cell(m, "Laat zien", null, { w: 50 }); cell(m, S.mode === 24 ? "Hele dag" : "Komende 12 uur", null, { w: 50, right: true }); tap(m, async () => { S.mode = S.mode === 24 ? 12 : 24; draw(); save(); });
     const c = row(52); cell(c, "Agenda's kiezen", null, { w: 80 }); cell(c, "›", null, { w: 20, right: true, color: P.soft }); tap(c, () => into("cals"));
     head("Meer");
     sw("Afleidende apps tegenhouden", S.guard, () => { S.guard = !S.guard; });
@@ -760,15 +759,15 @@ async function openApp() {
     if (!cal.cals.length) line("Geen agenda's gevonden.", { color: P.soft });
     for (const c of cal.cals) sw(c.title, !S.hide.includes(c.id), () => { S.hide = S.hide.includes(c.id) ? S.hide.filter(x => x !== c.id) : [...S.hide, c.id]; }, c.color);
   }
-  function draw() {
-    if (!open) return;
+  function fill() {
     if (screen === "timer" && !S.timer) screen = "home";
-    table.removeAllRows(); used = 0; rows = [];
+    used = 0; rows = [];
     ({ home, timer, finished, all, set: settings, cals: calendars, task, time, new: fresh })[screen]();
-    // Wit tot onderaan, ook als de iPhone op donker staat. Niet hoger dan het scherm, zodat een kort scherm bovenaan begint.
+    // Wit tot onderaan, ook als de iPhone op donker staat.
     row(Math.max(40, Device.screenSize().height - 100 - used));
-    if (shown) table.reload();
   }
+  // Ververst alleen wat er nu in beeld staat, bijvoorbeeld de lopende timer.
+  function draw() { if (shown && !chosen) { table.removeAllRows(); fill(); table.reload(); } }
 
   // ---- acties ----
   async function hours() {
@@ -781,31 +780,31 @@ async function openApp() {
     const from = await pick("Vanaf hoe laat wil je seintjes?", S.from); if (from == null) return;
     const to = await pick("Tot hoe laat wil je seintjes?", S.to); if (to == null) return;
     if (to - from < 240) return tell("Kies minstens 4 uur tussen begin en eind.");
-    S.from = from; S.to = to; draw(); await save();
+    S.from = from; S.to = to; draw(); save();
   }
   async function askStep(t) {
     const a = new Alert(); a.title = "Wat is het eerste kleine stapje?"; a.message = t.title;
     a.addTextField("Bijvoorbeeld: mand pakken", S.step[estKey(t.title)] || ""); a.addAction("Opslaan"); a.addCancelAction("Overslaan");
     if (await a.presentAlert() !== 0) return;
     const x = a.textFieldValue(0).trim(); if (x) S.step[estKey(t.title)] = x; else delete S.step[estKey(t.title)];
-    draw(); await save();
+    draw(); save();
   }
-  async function begin(t, five) {
+  function begin(t, five) {
     if (!S.timer) {
       S.tasks = [t, ...S.tasks.filter(x => x !== t)]; S.order = S.tasks.map(x => x.id);
       S.timer = { id: t.id, title: t.title, est: five ? 5 : t.dur, first: t.dur, since: Date.now(), acc: 0, small: !!five };
     }
-    go("timer"); await save();
+    go("timer"); save();
   }
-  async function done() {
+  function done() {
     const T = S.timer; result = { title: T.title, first: T.first, real: Math.max(1, Math.round(el() / MIN)) };
     S.hist[T.title] = result.real; S.lastDone = Date.now(); S.tasks = S.tasks.filter(t => t.id !== T.id); S.timer = null;
-    go("finished"); await change({ op: "klaar", id: T.id });
+    go("finished"); change({ op: "klaar", id: T.id });
   }
   const leaveNew = () => { if (screen === "new") back(); else draw(); };
   async function addTask(title, dur) {
     const t = { id: uid(), title, dur };
-    S.est[estKey(title)] = dur; S.tasks.push(t); leaveNew(); await change({ op: "nieuw", ref: t.id, titel: title });
+    S.est[estKey(title)] = dur; S.tasks.push(t); leaveNew(); change({ op: "nieuw", ref: t.id, titel: title });
     if (S.level > 1 && !S.step[estKey(title)]) await askStep(t);
   }
   async function add(kind) {
@@ -844,7 +843,7 @@ async function openApp() {
       const n = await q.presentSheet(); if (n < 0) return; c = W[n];
     }
     try { await addEvent({ title: r.title, s: at, e: at + dur * MIN, cal: c.id }); } catch (e) { logError(e); return tell("De afspraak is niet opgeslagen.\n" + e); }
-    S.lastCal = c.id; leaveNew(); await save(); await refreshCalendar();
+    S.lastCal = c.id; leaveNew(); save(); refreshCalendar().catch(logError);
   }
   async function tell(t) { const a = new Alert(); a.title = "Dagklok"; a.message = t; a.addCancelAction("Oké"); await a.presentAlert(); }
 
@@ -852,19 +851,28 @@ async function openApp() {
   if (S.timer) screen = "timer";
   else if (action === "start" && S.url && !S.tasks.length) await pull();
   if (!S.timer && action === "start" && S.tasks.length) await begin(S.tasks[0]);
-  draw();
-  const closed = table.present(false); shown = true;
   let last = nm();
   const clock = Timer.schedule(15000, true, () => { if (screen === "timer" || (screen === "home" && nm() !== last)) {
     // Elke minuut ook kijken of er op de laptop iets is bijgekomen.
-    if (nm() !== last && screen === "home") { refreshCalendar().then(pull).catch(logError); }
+    if (nm() !== last && screen === "home") { refreshCalendar().then(() => pull()).catch(logError); }
     last = nm(); draw();
   } });
   // Bij elke keer openen de seintjes opnieuw plannen, om je afspraken heen.
-  refreshCalendar().then(save).then(pull).catch(logError);
-  if (!S.timer && (action === "nieuw" || action === "start")) add("task").catch(logError);
-  await closed;
-  open = false; clock.invalidate(); timers.forEach(t => t.invalidate());
+  refreshCalendar().then(save).then(() => pull()).catch(logError);
+  if (!S.timer && (action === "nieuw" || action === "start")) chosen = () => add("task");
+  for (;;) {
+    if (!chosen) {
+      table = new UITable(); fill(); shown = true;
+      try { await table.present(false); } finally { shown = false; }
+      // De tik kan net na het sluiten binnenkomen.
+      if (!chosen) await new Promise(ok => Timer.schedule(400, false, () => ok()));
+      if (!chosen) break;
+    }
+    try { await chosen(); } catch (e) { logError(e); await tell("Dat lukte niet.\n" + (e.message || e)); }
+    chosen = null; release();
+  }
+  clock.invalidate();
+  await planning;
 }
 
 // Tekening van iemand die meewerkt tijdens de timer.
